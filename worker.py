@@ -20,7 +20,8 @@ def tool(name, description, properties, required):
 
 
 TOOLS = [
-    tool("reserve", "Reserve one task for 120 seconds. No task text is returned.", {}, []),
+    tool("reserve", "Reserve one task for 120 seconds. Optionally long-poll up to 25 seconds for queued work.",
+         {"wait": {"type": "integer", "minimum": 0, "maximum": 25}}, []),
     tool("receive", "Accept once and read the task. Use id and ticket from reserve.",
          IDENTITY, ["id", "ticket"]),
     tool("report", "Finish a received task. Supply output only when completed. "
@@ -70,10 +71,12 @@ def invoke(db, model, action, args, *, account=DEFAULT_ACCOUNT):
         return db.read_skill(model, args, account)
     if action.startswith("workspace_"):
         return db.file_operation(model, action, args, account)
+    if action == "reserve":
+        wait = args.get("wait", 0)
+        require(type(wait) is int and 0 <= wait <= 25, "invalid_arguments")
+        return db.offer(model, account=account, wait=wait)
     require(all(isinstance(value, str) for value in args.values()), "invalid_arguments")
     # Do not allow an external argument to override the pinned model or transport.
-    if action == "reserve":
-        return db.offer(model, account=account)
     if action == "receive":
         return db.accept(model, account=account, **args)
     return db.finish(model, account=account, **args)

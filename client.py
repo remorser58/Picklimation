@@ -20,7 +20,7 @@ KEY = r"[a-zA-Z0-9._:-]{1,96}"
 ACCOUNT = r"[a-z0-9][a-z0-9_-]{0,31}"
 JOB_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 TOOLS = local_mcp.owner_tools(
     MODELS[0], SHORT, models=MODELS, roles=ROLES, max_prompt=MAX_PROMPT,

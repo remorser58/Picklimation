@@ -20,6 +20,8 @@ import chat
 import api_product
 import local_mcp
 import responses_api
+from browser_bridge import BrowserBridge, BrowserError, BrowserTarget, DEFAULT_CDP_PORT, DEFAULT_URL
+from browser_queue import BrowserRunner
 from device_bridge import DeviceBridge, DeviceError, DeviceTarget, DEFAULT_MACOS_APP
 from device_queue import DeviceRunner
 from ledger import (ACCOUNT_NAME, ACTIVE_JOBS, DEFAULT_ACCOUNT, FAILURE_SECONDS, FINAL, MAX_ACCOUNTS, MAX_RUNS,
@@ -74,9 +76,28 @@ HINTS = {
     "invalid_after": "The only query on this path is after, a whole number.",
     "stale_or_wrong_ticket": "Call reserve again. A ticket belongs to one job.",
     "pickle_transport_changed": "The server now uses another transport than this request pinned. Submit again.",
-    "device_transport_inactive": "Device actions are available only when running in macos or droid device mode.",
+    "device_transport_inactive": "Device/browser actions are available only when running in macos, droid, aside or cdp mode.",
     "device_action_forbidden": "Only safe UI navigation actions (open_app, refresh, scroll_up, scroll_down) are permitted.",
-    "unknown_device_transport": "Use macos or droid device transport.",
+    "unknown_device_transport": "Use macos, droid, aside or cdp transport.",
+    "unknown_browser_transport": "Use aside or cdp browser transport.",
+    "browser_url_refused": "Pass an HTTPS pickle.com URL without credentials or fragments.",
+    "aside_profile_refused": "Pass an Aside profile UUID from `aside host profiles`.",
+    "aside_missing": "Install Aside Browser CLI (`aside`) or ensure it is on PATH or ~/.local/bin/aside.",
+    "aside_unavailable": "Open Aside Browser and ensure `aside mcp --profile <uuid>` is reachable.",
+    "aside_protocol_error": "Aside Browser MCP returned an unexpected protocol response.",
+    "aside_profile_disconnected": "Open the selected Aside Browser profile window first.",
+    "aside_tab_unavailable": "Open Aside Browser and verify the profile ID with `aside host profiles`.",
+    "chrome_profile_refused": "Pass a Google Chrome profile folder name such as Default or Profile 1.",
+    "invalid_cdp_port": "Pass a Chrome DevTools port between 1 and 65535.",
+    "cdp_unavailable": "Start Google Chrome/Chromium with --remote-debugging-port=9222 on 127.0.0.1.",
+    "cdp_protocol_error": "The loopback CDP debugger returned an invalid WebSocket/protocol frame.",
+    "browser_directory_refused": "Ensure the private browser state directory belongs to you with permissions 0700.",
+    "browser_disconnected": "The attached browser tab closed or disconnected. Reopen or restart.",
+    "browser_page_changed": "The attached Pickle browser page reloaded unexpectedly during inspection.",
+    "browser_timeout": "Timed out communicating with the attached browser session.",
+    "browser_navigation_failed": "Failed to navigate the attached browser tab to Pickle.",
+    "browser_composer_unavailable": "Open a Pickle chat screen in the attached browser tab first.",
+    "browser_provider_busy": "Pickle Web is currently generating a reply. Try again shortly.",
     "device_directory_refused": "Ensure the private state folder belongs to you with permissions 0700.",
     "device_app_not_installed": "Install Pickle.app on macOS or configure --app-path.",
     "device_app_not_running": "Open Pickle on the target device first or run open_app.",
@@ -317,9 +338,10 @@ class Endpoint(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "Picklimation/" + VERSION
     sys_version = ""
-    timeout = 10
+    timeout = 2
     committed = False
     finished = False
 
@@ -369,11 +391,14 @@ class Handler(BaseHTTPRequestHandler):
         sse = isinstance(value, bytes)
         body = (value if sse else (b"" if value is None else
                 json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()))
+        keep = (not sse and status < 400 and not self.server.store.stop.is_set()
+                and self.header("Connection", "").lower() != "close")
+        self.close_connection = not keep
         self.send_response(status)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8" if sse else "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
+        self.send_header("Connection", "keep-alive" if keep else "close")
         headers = {}
         if status >= 400 or status == 202:
             headers["X-Should-Retry"] = "false"
@@ -524,7 +549,7 @@ class Handler(BaseHTTPRequestHandler):
                 bridge = self._device_bridge(account)
                 try:
                     return self.send(200, bridge.status() if m.group(1) == "status" else bridge.observe())
-                except DeviceError as exc:
+                except (DeviceError, BrowserError) as exc:
                     raise Problem(503 if exc.code.endswith("unavailable") else 409, exc.code) from None
             m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})/runs(?:\?(.*))?", path)
             if m:
@@ -544,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
             bridge = self._device_bridge(account)
             try:
                 return self.send(200, bridge.control(action))
-            except DeviceError as exc:
+            except (DeviceError, BrowserError) as exc:
                 raise Problem(503 if exc.code.endswith("unavailable") else 409, exc.code) from None
         m = re.fullmatch(r"/v1/workspace/(workspace_[a-z]{1,16})", path)
         if m:
@@ -600,6 +625,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(200, db.control(m.group(1), m.group(2) == "pause"))
 
     def dispatch(self):
+        self.committed = False
+        self.finished = False
+        self.api_stream_error = None
         try:
             user = self.authenticate()
             data = self.read_object() if self.command == "POST" else None
@@ -628,30 +656,62 @@ def run(args, home):
             if accounts != (DEFAULT_ACCOUNT,):
                 raise SystemExit("Keep named connector keys in a separate --home from device mode.")
             saved = api_product.read_config(home)
-            pool_cfg = {DEFAULT_ACCOUNT: {
-                "app_path": getattr(args, "app_path", None) or saved.get("app_path") or DEFAULT_MACOS_APP,
-                "adb_serial": getattr(args, "adb_serial", None) or saved.get("adb_serial"),
-                "droidpod_url": getattr(args, "droidpod_url", None) or saved.get("droidpod_url"),
-                "droidpod_key_file": getattr(args, "droidpod_key_file", None) or saved.get("droidpod_key_file"),
-            }}
-            for name, entry in saved.get("device_accounts", {}).items():
-                pool_cfg[name] = {**pool_cfg[DEFAULT_ACCOUNT], **entry}
-            device_binding = {}
-            try:
-                for name, cfg in pool_cfg.items():
-                    bridge = DeviceBridge(DeviceTarget(
-                        transport=device_transport,
-                        account=name,
-                        app_path=cfg["app_path"],
-                        adb_serial=cfg.get("adb_serial"),
-                        droidpod_url=cfg.get("droidpod_url"),
-                        droidpod_key_file=cfg.get("droidpod_key_file"),
-                    ), home)
-                    stack.callback(bridge.close)
-                    device_binding[name] = bridge.binding_id()
-                    bridges[name] = bridge
-            except DeviceError as exc:
-                raise SystemExit("Device setup failed: " + exc.code) from None
+            if device_transport in ("aside", "cdp"):
+                pool_cfg = {DEFAULT_ACCOUNT: {
+                    "url": getattr(args, "browser_url", None) or saved.get("url") or DEFAULT_URL,
+                    "aside_profile": getattr(args, "aside_profile", None) or (saved.get("aside_profiles") or {}).get(DEFAULT_ACCOUNT),
+                    "chrome_profile": getattr(args, "chrome_profile", None) or (saved.get("chrome_profiles") or {}).get(DEFAULT_ACCOUNT),
+                    "cdp_port": getattr(args, "cdp_port", None) or saved.get("cdp_port") or DEFAULT_CDP_PORT,
+                }}
+                for name, entry in saved.get("browser_accounts", {}).items():
+                    extra = entry if isinstance(entry, dict) else {"url": entry}
+                    pool_cfg[name] = {
+                        "url": extra.get("url") or pool_cfg[DEFAULT_ACCOUNT]["url"],
+                        "aside_profile": (saved.get("aside_profiles") or {}).get(name) or extra.get("aside_profile"),
+                        "chrome_profile": (saved.get("chrome_profiles") or {}).get(name) or extra.get("chrome_profile"),
+                        "cdp_port": extra.get("cdp_port") or pool_cfg[DEFAULT_ACCOUNT]["cdp_port"],
+                    }
+                device_binding = {}
+                try:
+                    for name, cfg in pool_cfg.items():
+                        bridge = BrowserBridge(BrowserTarget(
+                            transport=device_transport,
+                            account=name,
+                            url=cfg["url"],
+                            aside_profile=cfg.get("aside_profile"),
+                            chrome_profile=cfg.get("chrome_profile"),
+                            cdp_port=int(cfg.get("cdp_port") or DEFAULT_CDP_PORT),
+                        ), home)
+                        stack.callback(bridge.close)
+                        device_binding[name] = bridge.binding_id()
+                        bridges[name] = bridge
+                except BrowserError as exc:
+                    raise SystemExit("Browser setup failed: " + exc.code) from None
+            else:
+                pool_cfg = {DEFAULT_ACCOUNT: {
+                    "app_path": getattr(args, "app_path", None) or saved.get("app_path") or DEFAULT_MACOS_APP,
+                    "adb_serial": getattr(args, "adb_serial", None) or saved.get("adb_serial"),
+                    "droidpod_url": getattr(args, "droidpod_url", None) or saved.get("droidpod_url"),
+                    "droidpod_key_file": getattr(args, "droidpod_key_file", None) or saved.get("droidpod_key_file"),
+                }}
+                for name, entry in saved.get("device_accounts", {}).items():
+                    pool_cfg[name] = {**pool_cfg[DEFAULT_ACCOUNT], **entry}
+                device_binding = {}
+                try:
+                    for name, cfg in pool_cfg.items():
+                        bridge = DeviceBridge(DeviceTarget(
+                            transport=device_transport,
+                            account=name,
+                            app_path=cfg["app_path"],
+                            adb_serial=cfg.get("adb_serial"),
+                            droidpod_url=cfg.get("droidpod_url"),
+                            droidpod_key_file=cfg.get("droidpod_key_file"),
+                        ), home)
+                        stack.callback(bridge.close)
+                        device_binding[name] = bridge.binding_id()
+                        bridges[name] = bridge
+                except DeviceError as exc:
+                    raise SystemExit("Device setup failed: " + exc.code) from None
         profile = None
         if getattr(args, "omp_profile", False):
             try:
@@ -688,8 +748,12 @@ def run(args, home):
         connector = stack.enter_context(Endpoint(args.worker_port, db, worker_keys,
                                                   False, args.public_host))
         if bridges:
-            db.device_runners = {name: DeviceRunner(db, bridge, owner.activity, name)
-                                 for name, bridge in bridges.items()}
+            db.device_runners = {
+                name: (BrowserRunner(db, bridge, owner.activity, name)
+                       if isinstance(bridge, BrowserBridge)
+                       else DeviceRunner(db, bridge, owner.activity, name))
+                for name, bridge in bridges.items()
+            }
             for runner in db.device_runners.values():
                 stack.callback(runner.close)
                 runner.start()
@@ -744,11 +808,15 @@ def main():
     profile.add_argument("--skills", action="append", default=[], metavar="FOLDER")
     serve = cmds.add_parser("serve", help="Run both local listeners in the foreground.")
     serve.add_argument("--api-product", action="store_true")
-    serve.add_argument("--device-transport", choices=("macos", "droid"))
+    serve.add_argument("--device-transport", choices=("macos", "droid", "aside", "cdp"))
     serve.add_argument("--app-path")
     serve.add_argument("--adb-serial")
     serve.add_argument("--droidpod-url")
     serve.add_argument("--droidpod-key-file")
+    serve.add_argument("--aside-profile")
+    serve.add_argument("--chrome-profile")
+    serve.add_argument("--cdp-port", type=int)
+    serve.add_argument("--browser-url")
     serve.add_argument("--require-idle", action="store_true")
     serve.add_argument("--port", type=int, default=int(os.getenv("PICKLIMATION_PORT", "8085")))
     serve.add_argument("--worker-port", type=int, default=8086)

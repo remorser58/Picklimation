@@ -1,24 +1,44 @@
-# Pickle2api API
+# Pickle2api API (`v0.2.0`)
 
-Use base URL `http://127.0.0.1:8085/v1`, owner key `~/.picklimation/owner.key`, and model `pickle2api` (or canonical `picklimation`).
+Use base URL `http://127.0.0.1:8085/v1`, owner key `~/.picklimation/owner.key`, and model `pickle2api` (or canonical `picklimation`). Both HTTP listeners speak **HTTP/1.1 keep-alive** and return `X-Should-Retry: false` on errors and `202` pending results.
 
-## Endpoints
+## Owner Endpoints (`8085`)
 
 | Method | Path | Contract |
 | --- | --- | --- |
-| GET | `/v1/models` | Product aliases and canonical `picklimation` model |
-| GET | `/v1/health` | Authenticated process health |
+| GET | `/v1/models` | Product aliases (`pickle2api`) and canonical `picklimation` model |
+| GET | `/v1/models/{id}` | Single model metadata (`pickle2api` or `picklimation`) |
+| GET | `/v1/health` | Authenticated process health and version |
 | GET | `/v1/readiness` | `200` when ready, `503` when blocked (`device_accounts` or connector worker status) |
-| GET | `/v1/capabilities` | Transport binding, limits, local MCP and Responses features |
-| GET | `/v1/accounts` | Worker/device account dispatch counts and holds |
+| GET | `/v1/capabilities` | Transport binding, limits, local MCP, browser session, and Responses features |
+| GET | `/v1/accounts` | Worker/device/browser account dispatch counts, in-flight jobs, and holds |
+| GET | `/v1/quota` | Aggregate 5-hour cap and hold status for `picklimation` |
 | POST | `/v1/jobs` | Queue durable job with `Idempotency-Key` |
-| GET | `/v1/jobs/{id}?wait=20` | Poll durable job status and result |
-| POST | `/v1/jobs/{id}/cancel` | Cancel unfinished job |
-| POST | `/v1/chat/completions` | OpenAI-compatible text Chat Completions (supports `--keyless-chat`, `stream=true`) |
-| POST | `/v1/responses` | OpenAI Responses create (`background=true`, `stream=true`) |
+| GET | `/v1/jobs/{id}?wait=20` | Long-poll durable job status and result (`0..25` seconds) |
+| POST | `/v1/jobs/{id}/cancel` | Cancel unfinished job (`running` cancels trigger `uncertain` hold) |
+| GET | `/v1/jobs/{id}/runs?after=0` | Paginated command audit log for exec-enabled jobs |
+| POST | `/v1/accounts/{name}/pause\|resume` | Per-account hold control (`unknown_account` on missing alias) |
+| POST | `/v1/quota/picklimation/pause\|resume` | Route-level hold control (`manual`, `uncertain` recovery) |
+| POST | `/v1/chat/completions` | OpenAI-compatible text Chat Completions (`--keyless-chat`, `stream=true`, `X-Worker-Account`) |
+| POST | `/v1/responses` | OpenAI Responses create (`background=true`, `stream=true`, `X-Worker-Account`) |
 | GET | `/v1/responses/{resp_id}` | Retrieve Responses snapshot |
 | POST | `/v1/responses/{resp_id}/cancel` | Cancel background Response |
-| GET | `/v1/device/status` | Live macOS/Android Pickle app readiness and approval gate check |
-| GET | `/v1/device/observe` | Current visible UI texts, composer state and buttons |
+| GET | `/v1/device/status` | Live macOS, Android, Aside, or Chrome CDP readiness and approval gate check |
+| GET | `/v1/device/observe` | Current visible UI texts, composer state, and buttons (optional `?account=`) |
 | POST | `/v1/device/control` | Safe UI navigation (`open_app`, `refresh`, `scroll_up`, `scroll_down`) |
 | POST | `/v1/workspace/{action}` | Bounded local workspace operations when `--workspace` is active |
+
+## Connector Endpoints (`8086`)
+
+- `POST /mcp`: JSON-RPC (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) exposing `reserve` (supports optional `wait: 0..25` seconds for instant wakeup), `receive`, `report`, optional `skill_read`, and scoped `workspace_*` tools.
+- `POST /work/{action}`: REST mirror of connector tools with worker Bearer authentication.
+
+## Client Examples
+
+```sh
+KEY=$(cat ~/.picklimation/owner.key)
+curl -sS http://127.0.0.1:8085/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"pickle2api","messages":[{"role":"user","content":"오늘 일정 요약해 줘"}]}'
+```

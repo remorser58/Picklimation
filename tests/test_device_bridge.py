@@ -1,0 +1,147 @@
+"""Offline tests for macOS Accessibility, Android ADB XML and DroidPod Remote MCP bridges."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import device_bridge as dbmod
+from device_bridge import DeviceBridge, DeviceError, DeviceTarget, classify_texts
+
+
+SAMPLE_ANDROID_XML = b"""<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" class="android.widget.FrameLayout" package="com.pickle.client" bounds="[0,0][1080,2400]">
+    <node index="0" text="\xec\x95\x88\xeb\x85\x95\xed\x95\x98\xec\x84\xb8\xec\x9a\x94" class="android.widget.TextView" package="com.pickle.client" enabled="true" bounds="[40,200][900,300]" />
+    <node index="1" text="" class="android.widget.EditText" package="com.pickle.client" enabled="true" bounds="[40,2100][880,2240]" />
+    <node index="2" text="Send" content-desc="Send" class="android.widget.Button" package="com.pickle.client" clickable="true" enabled="true" bounds="[900,2100][1040,2240]" />
+  </node>
+</hierarchy>
+"""
+
+
+class DeviceBridgeTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir(mode=0o700)
+        self.app = self.root / "Pickle.app"
+        self.app.mkdir()
+
+    def test_safety_classification_blocks_payment_and_booking_approvals(self):
+        code, ready, marker = classify_texts(["식당 예약을 확정할까요?", "예약 확정"], has_composer=True)
+        self.assertEqual((code, ready), ("action_approval_required", False))
+        self.assertIn("예약 확정", marker)
+        self.assertEqual(classify_texts(["오늘 무료 한도를 모두 사용했어요."])[:2], ("quota_exhausted", False))
+        self.assertEqual(classify_texts(["로그인이 필요합니다."])[:2], ("login_required", False))
+        self.assertEqual(classify_texts(["답변입니다."])[:2], ("ready", True))
+
+    def test_macos_jxa_passes_prompt_via_stdin_and_deduplicates_by_receipt(self):
+        bridge = DeviceBridge(DeviceTarget(transport="macos", app_path=str(self.app)), self.home)
+        seen_argv = []
+        seen_stdin = []
+        responses = iter([
+            {"app_open": True, "has_composer": True, "texts": ["환영합니다"], "buttons": ["Send"], "window_title": "Pickle"},
+            {"ok": True},
+            {"app_open": True, "has_composer": True, "texts": ["환영합니다", "처리 완료!"], "buttons": ["Send"]},
+            {"app_open": True, "has_composer": True, "texts": ["환영합니다", "처리 완료!"], "buttons": ["Send"]},
+            {"app_open": True, "has_composer": True, "texts": ["환영합니다", "처리 완료!"], "buttons": ["Send"]},
+        ])
+
+        def fake_run(cmd, input=b"", capture_output=True, timeout=15):
+            seen_argv.append(cmd)
+            if input:
+                seen_stdin.append(input.decode("utf-8"))
+            payload = next(responses)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload).encode(), stderr=b"")
+
+        with patch.object(dbmod, "osascript_path", return_value="/usr/bin/osascript"), \
+                patch.object(dbmod.subprocess, "run", side_effect=fake_run), \
+                patch.object(dbmod.time, "sleep"):
+            secret_prompt = "SECRET_PROMPT_TEXT_NO_ARGV"
+            outcome, text = bridge.ask("job-1", secret_prompt, wait=10)
+            self.assertEqual((outcome, text), ("completed", "처리 완료!"))
+            # Prompt must travel via stdin, never argv.
+            self.assertEqual(seen_stdin, [secret_prompt])
+            for args in seen_argv:
+                self.assertNotIn(secret_prompt, " ".join(args))
+            # Re-asking same job id replays stored receipt without a second send.
+            self.assertEqual(bridge.ask("job-1", secret_prompt, wait=10), ("completed", "처리 완료!"))
+            self.assertEqual(len(seen_stdin), 1)
+
+    def test_adb_observe_send_and_action_whitelist(self):
+        bridge = DeviceBridge(DeviceTarget(transport="droid", adb_serial="emulator-5554"), self.home)
+        commands = []
+
+        def fake_adb(*args, timeout=12):
+            commands.append(args)
+            if args[0] == "get-state":
+                return b"device\n"
+            if args[:2] == ("exec-out", "cat"):
+                return SAMPLE_ANDROID_XML
+            return b""
+
+        with patch.object(bridge, "_adb_cmd", side_effect=fake_adb):
+            obs = bridge.observe()
+            self.assertTrue(obs["ready"])
+            self.assertEqual(obs["via"], "adb")
+            self.assertEqual(obs["composer_bounds"], "[40,2100][880,2240]")
+            bridge.control("scroll_down")
+            with self.assertRaises(DeviceError) as refused:
+                bridge.control("confirm_payment")
+            self.assertEqual(refused.exception.code, "device_action_forbidden")
+
+    def test_droidpod_loopback_http_observe_and_send(self):
+        key_file = self.home / "droidpod.key"
+        key_file.write_text("droidpod-token-123456\n", encoding="utf-8")
+        key_file.chmod(0o600)
+        calls = []
+
+        class DroidPodStub(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                if self.headers.get("Authorization") != "Bearer droidpod-token-123456":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.loads(raw)
+                name = body["params"]["name"]
+                calls.append(name)
+                if name == "screen_read":
+                    out = {"app_open": True, "has_composer": True, "logged_in": True,
+                           "texts": ["안녕"] if "input_and_send" not in calls else ["안녕", "피클 응답 완료"],
+                           "buttons": ["Send"]}
+                else:
+                    out = {"ok": True}
+                resp = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+                    "content": [{"type": "text", "text": json.dumps(out)}], "isError": False
+                }}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = HTTPServer(("127.0.0.1", 0), DroidPodStub)
+        t = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        bridge = DeviceBridge(DeviceTarget(
+            transport="droid",
+            droidpod_url=f"http://127.0.0.1:{srv.server_port}/mcp",
+            droidpod_key_file=str(key_file),
+        ), self.home)
+        with patch.object(dbmod.time, "sleep"):
+            outcome, output = bridge.ask("job-dp-1", "테스트 요청", wait=10)
+        self.assertEqual((outcome, output), ("completed", "피클 응답 완료"))
+        self.assertEqual(stat.S_IMODE(bridge.receipt_path.stat().st_mode), 0o600)

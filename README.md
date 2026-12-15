@@ -1,8 +1,10 @@
-# Picklimation · Pickle2api (피클동화 · 피클쫀쿠)
+# Picklimation · Pickle2api (핔동화)
 
 **English** | [한국어](docs/i18n/README.ko.md) | [日本語](docs/i18n/README.ja.md) | [简体中文](docs/i18n/README.zh-CN.md)
 
-**Picklimation (Pickle2api · 피클동화 · 피클쫀쿠)** exposes [Pickle (`pickle.com`, `com.pickle.client`)](https://www.pickle.com/) as a **local OpenAI-compatible HTTP/1.1 API (`/v1/chat/completions`, `/v1/responses`)** and a **local/remote MCP gateway** — powered purely by Python 3.10+ standard library with zero third-party runtime dependencies.
+**Picklimation (핔동화)** connects [Pickle](https://www.pickle.com/) to a local OpenAI-compatible API for Chat Completions and Responses, a Python CLI and an MCP server. Use [pickle2cli.py](docs/skills/pickle-cli/SKILL.md) to submit prompts, pipe text and attach files. Requires Python 3.10+ on macOS or Linux.
+
+**핔동화(Picklimation)**는 [피클(Pickle)](https://www.pickle.com/)을 로컬 OpenAI 호환 API와 MCP 서버로 연결합니다. [pickle2cli.py](docs/skills/pickle-cli/SKILL.md)로 터미널에서 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. macOS와 Linux에서 Python 3.10 이상으로 실행하며 외부 Python 패키지가 필요 없습니다.
 
 ## Connection requirements
 
@@ -18,7 +20,7 @@ Start the server, then run `python3 -B pickle2api.py status` in a second termina
 
 Related sibling projects:
 - [Bot Hub (`bothub`)](https://github.com/remorser58/bothub): Unified local orchestrator and shared agent threads across providers and external bots.
-- [Keyrimation · Keyring2api (키링동화)](https://github.com/remorser58/Keyrimation): Keyring (`com.ilevit.pmf.pepper`) local API & MCP bridge.
+- [Keyrimation · Keyring2api (킬동화)](https://github.com/remorser58/Keyrimation): Keyring (`com.ilevit.pmf.pepper`) local API & MCP bridge.
 - [Musemation · Muse2api (뮺동화)](https://github.com/remorser58/Musemation): Meta Muse local API & MCP bridge.
 - [Duetomation · Duet2api (듓동화)](https://github.com/remorser58/Duetomation): Claude Duet local API & MCP bridge.
 
@@ -101,7 +103,7 @@ python3 -B tools/build_release.py --output /tmp/picklimation-dist
 
 ## CLI (`pickle2cli.py`, 2cli)
 
-Agent-native CLI wrapper around the local `pickle2api` / `server.py` owner API with piped stdin, `-f <file>` context, interactive REPL (`/observe`, `/device`, `/control`), and semantic exit codes (`0` OK, `1` error, `2` usage, `3` auth, `4` quota, `5` `action_approval_required`) — see [SKILL.md](docs/skills/pickle-cli/SKILL.md).
+Start the Pickle2api server first. The [Pickle CLI guide](docs/skills/pickle-cli/SKILL.md) covers the interactive shell, files, standard input and exit codes. If `pickle` is already installed by another program, use `python3 -B pickle2cli.py` directly or choose a separate directory with `--bin-dir`.
 
 ```sh
 python3 -B pickle2cli.py install-cli --json    # Install ~/.local/bin/pickle

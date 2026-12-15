@@ -1,8 +1,8 @@
-# Picklimation · Pickle2api (English Reference)
+# Picklimation · Pickle2api (핔동화)
 
 [English](../../README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-**Picklimation (Pickle2api)** turns [Pickle (`pickle.com`, `com.pickle.client`)](https://www.pickle.com/) into a local OpenAI-compatible HTTP/1.1 API (`/v1/chat/completions`, `/v1/responses`) and local/remote MCP gateway using only the Python 3.10+ standard library.
+**Picklimation (핔동화)** connects [Pickle](https://www.pickle.com/) to a local OpenAI-compatible API for Chat Completions and Responses, a Python CLI and an MCP server. Use [pickle2cli.py](../skills/pickle-cli/SKILL.md) to submit prompts, pipe text and attach files. Requires Python 3.10+ on macOS or Linux.
 
 ## Connection requirements
 

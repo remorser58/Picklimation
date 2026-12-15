@@ -1,12 +1,12 @@
-# Picklimation · Pickle2api (피클동화 · 피클쫀쿠)
+# Picklimation · Pickle2api (핔동화)
 
 [English](../../README.md) · **한국어** | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-**Picklimation(Pickle2api · 피클동화 · 피클쫀쿠)**는 [피클(`pickle.com`, `com.pickle.client`)](https://www.pickle.com/)을 **로컬 OpenAI 호환 HTTP/1.1 API(`/v1/chat/completions`, `/v1/responses`)** 와 **로컬·원격 MCP 게이트웨이**로 연결하는 순수 Python 3.10+ 표준 라이브러리 프로젝트입니다. 별도 Node/npm/외부 패키지 설치 없이 macOS와 Linux에서 바로 실행할 수 있습니다.
+**핔동화(Picklimation)**는 [피클(Pickle)](https://www.pickle.com/)을 로컬 OpenAI 호환 API와 MCP 서버로 연결합니다. [pickle2cli.py](../skills/pickle-cli/SKILL.md)로 터미널에서 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. macOS와 Linux에서 Python 3.10 이상으로 실행하며 외부 Python 패키지가 필요 없습니다.
 
 이 프로젝트는 [MIT 라이선스](../../LICENSE)로 배포됩니다. 관련 형제 저장소:
 - [Bot Hub (`bothub`)](https://github.com/remorser58/bothub): 여러 2API 제공자와 봇을 하나의 로컬 작업 큐 및 공유 스레드로 통합하는 오케스트레이터
-- [Keyrimation · Keyring2api (키링동화)](https://github.com/remorser58/Keyrimation): 키링(`com.ilevit.pmf.pepper`) 로컬 API 및 MCP 브릿지
+- [Keyrimation · Keyring2api (킬동화)](https://github.com/remorser58/Keyrimation): 키링(`com.ilevit.pmf.pepper`) 로컬 API 및 MCP 브릿지
 - [Musemation · Muse2api (뮺동화)](https://github.com/remorser58/Musemation): Meta Muse 로컬 API 및 MCP 브릿지
 - [Duetomation · Duet2api (듓동화)](https://github.com/remorser58/Duetomation): Claude Duet 로컬 API 및 MCP 브릿지
 

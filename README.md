@@ -91,3 +91,15 @@ python3 -B -m unittest discover -s tests -v
 python3 -B config.py connector connector.example.com > connector.openapi.json
 python3 -B tools/build_release.py --output /tmp/picklimation-dist
 ```
+
+## CLI (`pickle2cli.py`, 2cli)
+
+Agent-native CLI wrapper around the local `pickle2api` / `server.py` owner API with piped stdin, `-f <file>` context, interactive REPL (`/observe`, `/device`, `/control`), and semantic exit codes (`0` OK, `1` error, `2` usage, `3` auth, `4` quota, `5` `action_approval_required`) — see [SKILL.md](docs/skills/pickle-cli/SKILL.md).
+
+```sh
+python3 -B pickle2cli.py install-cli --json    # Install ~/.local/bin/pickle
+pickle status --json
+pickle observe --json
+pickle ask --json "Summarize recent activity"
+git diff | pickle ask -f README.md --json "Review this change"
+```

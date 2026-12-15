@@ -6,8 +6,11 @@ import xml.etree.ElementTree as ET
 
 
 SEND: Final = r"^(?:send(?: message)?|(?:메시지\s*)?(?:보내기|전송))$"
-CHAT: Final = r"composer|chat|message|prompt|메시지|채팅|질문|대화"
-FOREIGN: Final = r"search|password|passcode|verification|phone|otp|검색|비밀번호|인증|전화번호"
+# A Send button also appears on feedback forms. Require evidence on the field itself.
+CHAT: Final = (r"(?:^|[^a-z0-9])(?:chat|conversation)(?:[ _.-]*(?:input|field|composer|message|prompt|text|box|edit))*"
+               r"(?:$|[^a-z0-9])|채팅|대화(?:창|\s*입력)|(?:ask|질문하기)\s*(?:pickle|keyring|피클|키링)")
+FOREIGN: Final = (r"search|password|passcode|verification|phone|otp|feedback|support|contact|comment|review|report"
+                  r"|검색|비밀번호|인증|전화번호|문의|고객\s*센터|건의|피드백|신고|리뷰|댓글")
 ASSISTANT: Final = (r"(?:^|[./:_-])(?:assistant(?:[_-]?(?:message|answer|reply|response))?|답변"
                     r"|(?:bot|ai|incoming|received)[_-]?(?:message|answer|response))"
                     r"(?:[_-]?(?:text|body|content))?(?:[._-][0-9]+)?$")
@@ -67,6 +70,7 @@ def android_screen(root: ET.Element, package: str) -> AndroidScreen:
     if not screen["app_open"]:
         return screen
     fields, sends = [], []
+    parents = {child: parent for parent in root.iter() for child in parent}
     for node in root.iter("node"):
         if node.get("package") != package or node.get("visible-to-user") == "false":
             continue
@@ -105,9 +109,15 @@ def android_screen(root: ET.Element, package: str) -> AndroidScreen:
                 screen["message_texts"].append(text)
     if len(fields) == 1 and len(sends) <= 1:
         field, label = fields[0]
+        # A feedback form can reuse the chat widget. Check its own ancestors only.
+        parent = parents.get(field)
+        while parent is not None:
+            if re.search(FOREIGN, parent.get("resource-id", "").rsplit("/", 1)[-1], re.I):
+                return screen
+            parent = parents.get(parent)
         bounds = field.get("bounds", "")
         if (field.get("password") != "true" and center(bounds) and not re.search(FOREIGN, label, re.I)
-                and (sends or re.search(CHAT, label, re.I))):
+                and re.search(CHAT, label, re.I)):
             value = "" if field.get("showing-hint-text") == "true" else field.get("text", "")
             screen.update(has_composer=True, composer_bounds=bounds, composer_id=field.get("resource-id", ""),
                           composer_focused=field.get("focused") == "true", composer_text=value,

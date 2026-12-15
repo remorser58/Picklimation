@@ -17,7 +17,7 @@ SAMPLE_ANDROID_XML = b"""<?xml version='1.0' encoding='UTF-8' standalone='yes' ?
 <hierarchy rotation="0">
   <node index="0" text="" class="android.widget.FrameLayout" package="com.pickle.client" bounds="[0,0][1080,2400]">
     <node index="0" text="\xec\x95\x88\xeb\x85\x95\xed\x95\x98\xec\x84\xb8\xec\x9a\x94" class="android.widget.TextView" package="com.pickle.client" enabled="true" bounds="[40,200][900,300]" />
-    <node index="1" text="" class="android.widget.EditText" package="com.pickle.client" enabled="true" bounds="[40,2100][880,2240]" />
+    <node index="1" resource-id="chat_input" text="" class="android.widget.EditText" package="com.pickle.client" enabled="true" bounds="[40,2100][880,2240]" />
     <node index="2" text="Send" content-desc="Send" class="android.widget.Button" package="com.pickle.client" clickable="true" enabled="true" bounds="[900,2100][1040,2240]" />
   </node>
 </hierarchy>
@@ -95,6 +95,30 @@ class DeviceBridgeTests(unittest.TestCase):
             with self.assertRaises(DeviceError) as refused:
                 bridge.control("confirm_payment")
             self.assertEqual(refused.exception.code, "device_action_forbidden")
+
+    def test_send_button_alone_never_authorizes_typing_in_a_form(self):
+        bridge = DeviceBridge(DeviceTarget(transport="droid", adb_serial="phone"), self.home)
+        for index, label in enumerate((b"feedback", b"", b"message", b"support_chat", b"feedback_message")):
+            with self.subTest(label=label):
+                screen = SAMPLE_ANDROID_XML.replace(b'chat_input', label).replace(
+                    b'class="android.widget.EditText"', b'class="android.widget.EditText" focused="true"')
+                writes = []
+
+                def adb(*args, **options):
+                    if args[0] == "get-state":
+                        return b"device"
+                    if args[:2] == ("shell", "settings"):
+                        return b"com.android.adbkeyboard/.AdbIME"
+                    if args[:2] == ("exec-out", "cat"):
+                        return screen
+                    if args[:2] in (("shell", "input"), ("shell", "-T")) or options.get("stdin_bytes"):
+                        writes.append(args)
+                    return b""
+
+                with patch.object(bridge, "_adb_cmd", side_effect=adb):
+                    outcome = bridge.ask(f"form-{index}", "개인 요청", wait=2)
+                self.assertEqual(writes, [])
+                self.assertEqual(outcome, ("failed", None))
 
     def test_droidpod_loopback_http_observe_and_send(self):
         key_file = self.home / "droidpod.key"

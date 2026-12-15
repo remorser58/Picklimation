@@ -68,7 +68,7 @@ function screen(proc) {
   if (!identified || !proc.frontmost()) return {view:closed};
   const field = fields.length === 1 ? fields[0] : null;
   if (!modal && field && !foreignLabel.test(field.label) && !/secure/i.test(field.label)
-      && sends.length <= 1 && (sends.length || chatLabel.test(field.label))) {
+      && !foreignLabel.test(title) && sends.length <= 1 && chatLabel.test(field.label)) {
     view.has_composer = true;
     view.has_draft = field.el.value() !== "";
   }
@@ -101,11 +101,16 @@ function run() {
   if (!prompt || !proc.frontmost() || !first.composer.focused() || first.composer.value() !== "") {
     return refuse("device_composer_unavailable");
   }
-  first.composer.value = prompt;
+  const focused = screen(proc);
+  if (focused.blocked || !focused.composer || focused.view.has_draft || !focused.composer.focused()
+      || focused.view.window_title !== first.view.window_title
+      || JSON.stringify(focused.view.turns) !== JSON.stringify(first.view.turns)) return refuse("device_composer_unavailable");
+  focused.composer.value = prompt;
   delay(0.15);
   const fresh = screen(proc);
   if (fresh.blocked || !fresh.composer || !fresh.send || !fresh.send.enabled()
       || fresh.view.window_title !== first.view.window_title || !fresh.composer.focused()
+      || JSON.stringify(fresh.view.turns) !== JSON.stringify(first.view.turns)
       || fresh.composer.value() !== prompt || !proc.frontmost()) return refuse("device_composer_unavailable");
   fresh.send.click();
   for (let n = 0; n < 10 && proc.frontmost(); n++) {

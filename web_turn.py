@@ -1,4 +1,5 @@
 """Web chat evidence shared by the Aside and loopback CDP transports."""
+import json
 from typing import TypedDict
 
 import native_input
@@ -43,9 +44,18 @@ _SURFACE = r"""
   const messages = all(document, '[data-message-author-role], [data-message-role]');
   const turns = messages.map(el => [el.getAttribute('data-message-author-role') || el.getAttribute('data-message-role'), el.innerText || el.textContent || '']);
   const value = () => field?.value ?? field?.innerText ?? '';
-  const chat = field?.closest('[data-testid*="chat"], [data-testid*="composer"], [role="log"]') ||
-    /chat|message|prompt|메시지|질문|채팅/i.test([field?.placeholder,field?.getAttribute('aria-label')].join(' '));
-  const composer = !notices.length && field && (chat || turns.length > 0) && send.length === 1;
+  const chat = new RegExp(%CHAT%, 'i');
+  const foreign = new RegExp(%FOREIGN%, 'i');
+  const describe = el => ['id', 'name', 'aria-label', 'placeholder', 'data-testid']
+    .map(key => el?.getAttribute(key) || '').join(' ');
+  const isChat = () => {
+    if (!field || !chat.test(describe(field))) return false;
+    for (let el = field; el && el !== document.body; el = el.parentElement) {
+      if (foreign.test(describe(el))) return false;
+    }
+    return true;
+  };
+  const composer = !notices.length && isChat() && send.length === 1;
   const guards = [...notices.map(text), ...buttons.map(label)];
   const inline = () => scope ? all(scope, '[role="status"], [data-testid*="quota"], [data-testid*="approval"], [data-testid*="jelly"]') : [];
   guards.push(...inline().map(text));
@@ -55,7 +65,7 @@ _SURFACE = r"""
   const streaming = last?.matches('[data-streaming="true"], [data-status="streaming"], [data-status="in_progress"]');
   const finished = !failed && !streaming && ['complete', 'completed', 'done'].includes(status);
   const revision = JSON.stringify([location.href, turns, guards]);
-"""
+""".replace("%CHAT%", json.dumps(native_input.CHAT)).replace("%FOREIGN%", json.dumps(native_input.FOREIGN))
 
 INSPECT = r"() => {" + _SURFACE + r"""
   return {app_open:true, has_composer:!!composer, busy:busy || !!streaming, failed, draft:!!value(), finished,
@@ -68,6 +78,9 @@ SEND = r"promptText => {" + _SURFACE + r"""
     return {ok:false, code:'browser_page_changed'};
   const prompt = promptText.text;
   field.focus();
+  if (!isChat() || document.activeElement !== field || !scope.contains(field) || value() ||
+      all(document, noticeSelector).length || location.href !== promptText.url)
+    return {ok:false, code:'browser_page_changed'};
   if (field.isContentEditable) field.textContent = prompt;
   else {
     const proto = field.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -75,7 +88,8 @@ SEND = r"promptText => {" + _SURFACE + r"""
   }
   field.dispatchEvent(new InputEvent('input', {bubbles:true, data:prompt, inputType:'insertText'}));
   const button = send[0];
-  if (!field.isConnected || !button.isConnected || !visible(button) || button.disabled ||
+  if (!isChat() || document.activeElement !== field || !scope.contains(field) || !scope.contains(button) ||
+      !field.isConnected || !button.isConnected || !visible(button) || button.disabled ||
       button.getAttribute('aria-disabled') === 'true' || value() !== prompt ||
       label(button) !== guards[notices.length + buttons.indexOf(button)] ||
       location.href !== promptText.url || all(document, noticeSelector).length ||

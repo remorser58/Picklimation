@@ -610,7 +610,8 @@ class DeviceBridge:
         seen = self._screen(raw, entered=expected)
         if not seen["ready"]:
             raise DeviceError(seen["code"])
-        if raw["composer_id"] != before.get("composer_id") or not raw["composer_focused"]:
+        if (raw["composer_id"] != before.get("composer_id") or not raw["composer_focused"]
+                or seen.get("turns") != before.get("turns")):
             raise DeviceError("device_composer_unavailable")
         return seen
 

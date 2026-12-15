@@ -738,6 +738,7 @@ def run(argv=None):
         devices = discover_adb_devices()
         if len(devices) == 1 and (guided or args.command == "setup"):
             config["adb_serial"] = devices[0][0]
+    targets.check_worker_host(args.public_host, config["backend"])
     targets.resolve(config)
     if args.command == "setup" or guided:
         initialize(home)

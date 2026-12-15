@@ -13,6 +13,11 @@ BROWSERS = ("aside", "cdp")
 NATIVE_FIELDS = ("app_path", "adb_serial", "droidpod_url", "droidpod_key_file")
 
 
+def check_worker_host(host: str | None, backend: str | None) -> None:
+    if host and backend not in (None, "connector"):
+        raise SystemExit("원격 작업자 도메인은 connector 전용입니다. 도메인을 빼거나 별도 --home에서 connector를 설정하세요.")
+
+
 def select_default(config: dict, args: Namespace) -> None:
     """Apply explicit options without inheriting a different device's credentials."""
     if args.adb_serial is not None and (args.droidpod_url is not None or args.droidpod_key_file is not None):

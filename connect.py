@@ -148,8 +148,6 @@ def prepare(home, host, profiled=False):
             raise SystemExit(str(exc)) from None
     server.private(home)
     lock = home / "server.lock"
-    if os.path.lexists(lock):
-        verify_file(lock)
     with server.instance(home):
         path = home / "jobs.sqlite3"
         staging = omp_profile.STAGING
@@ -219,6 +217,10 @@ def main():
         return
     os.umask(0o077)
     home = Path(os.getenv(ENV + "_HOME") or server.DEFAULT_HOME).expanduser().absolute()
+    if args.host:
+        import api_product
+        import targets
+        targets.check_worker_host(args.host, args.device_transport or api_product.read_config(home).get("backend"))
     first_setup = prepare(home, args.host, args.omp_profile)
     print("OMP 설정 조각", home / "omp.json")
     print("서비스 확인", ACCOUNT)

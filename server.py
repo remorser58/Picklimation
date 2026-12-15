@@ -258,11 +258,21 @@ def account_key(home, account, remove=False):
 @contextmanager
 def instance(home):
     import fcntl
-    with (home / "server.lock").open("a") as lock:
+    try:
+        fd = os.open(home / "server.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError:
+        raise SystemExit("Cannot open the private server lock. Check server.lock and its owner.") from None
+    with os.fdopen(fd, "wb") as lock:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size:
+            raise SystemExit("Use an empty, private server.lock file owned by this account.")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("A server already owns this directory.") from None
+        # Earlier setup commands created this empty file with the caller's umask.
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
         yield
 
 
@@ -801,6 +811,8 @@ def main():
     serve.add_argument("--pickle-cap", type=int)
     args = parser.parse_args()
     home = Path(os.getenv("PICKLIMATION_HOME") or DEFAULT_HOME).expanduser()
+    if args.command == "serve":
+        targets.check_worker_host(args.public_host, args.device_transport)
     private(home)
     if args.command == "init":
         with instance(home):

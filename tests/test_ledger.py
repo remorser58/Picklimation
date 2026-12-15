@@ -26,7 +26,14 @@ class LedgerParityTests(unittest.TestCase):
         self.assertIsNotNone(db.quota())
 
     def test_long_poll_reserve_wakes_immediately_on_submit_and_resume(self):
-        db = Ledger(self.store, create=True)
+        waiting = threading.Event()
+
+        class WaitingLedger(Ledger):
+            def await_arrival(self, seen, timeout, stopped):
+                waiting.set()
+                super().await_arrival(seen, timeout, stopped)
+
+        db = WaitingLedger(self.store, create=True)
         holder = {}
 
         def waiter():
@@ -36,7 +43,7 @@ class LedgerParityTests(unittest.TestCase):
 
         thread = threading.Thread(target=waiter, daemon=True)
         thread.start()
-        time.sleep(0.08)
+        self.assertTrue(waiting.wait(timeout=2))
         job, _ = db.submit("wake-k1", {"model": "picklimation", "prompt": "즉시 기상", "role": "worker"})
         thread.join(timeout=2)
         self.assertFalse(thread.is_alive())
@@ -50,6 +57,42 @@ class LedgerParityTests(unittest.TestCase):
         self.assertFalse(res["available"])
         self.assertEqual(res["reason"], "manual")
         db.control("picklimation", False)
+
+    def _running_and_queued(self):
+        self.now = 200000
+        db = Ledger(self.store, create=True, clock=lambda: self.now, account_cap=None)
+        first, _ = db.submit("first", {"model": "picklimation", "prompt": "첫 요청", "ttl_seconds": 5})
+        second, _ = db.submit("second", {"model": "picklimation", "prompt": "대기 요청", "ttl_seconds": 60})
+        offer = db.offer("picklimation")
+        self.assertEqual(offer["id"], first["id"])
+        db.accept("picklimation", first["id"], offer["ticket"])
+        return db, first["id"], second["id"]
+
+    def test_account_resume_preserves_uncertain_hold_discovered_at_expiry(self):
+        db, first, second = self._running_and_queued()
+        self.assertEqual(db.account_control("default", True)["paused"], "manual")
+        self.now += 6
+        self.assertEqual(db.account_control("default", False)["paused"], "uncertain")
+        self.assertEqual(db.get(first)["state"], "uncertain")
+        self.assertEqual(db.offer("picklimation"), {"available": False, "reason": "uncertain"})
+        self.assertEqual(db.get(second)["state"], "queued")
+        self.assertIsNone(db.account_control("default", False)["paused"])
+        offer = db.offer("picklimation")
+        self.assertTrue(offer["available"])
+        self.assertEqual(offer["id"], second)
+
+    def test_route_resume_preserves_uncertain_hold_discovered_at_expiry(self):
+        db, first, second = self._running_and_queued()
+        # No existing pause. The first resume itself discovers the expired job.
+        self.now += 5
+        self.assertEqual(db.control("picklimation", False)["paused"], "uncertain")
+        self.assertEqual(db.get(first)["state"], "uncertain")
+        self.assertEqual(db.offer("picklimation"), {"available": False, "reason": "uncertain"})
+        self.assertEqual(db.get(second)["state"], "queued")
+        self.assertIsNone(db.control("picklimation", False)["paused"])
+        offer = db.offer("picklimation")
+        self.assertTrue(offer["available"])
+        self.assertEqual(offer["id"], second)
 
     def test_aside_and_cdp_device_bindings_recover_as_uncertain(self):
         bind = "aside:" + hashlib.sha256(b"aside-test").hexdigest()

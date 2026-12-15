@@ -51,7 +51,7 @@ class DeviceBridgeTests(unittest.TestCase):
                    "turns": [], "window_title": "Pickle"}
         pending = {**initial, "turns": [["user", secret_prompt]], "busy": True}
         completed = {**initial, "texts": ["이전 대화", secret_prompt, "처리 완료!"],
-                     "turns": [["user", secret_prompt], ["assistant", "처리 완료!"]]}
+                     "turns": [["user", secret_prompt], ["assistant", "처리 완료!"]], "finished": True}
         responses = iter([initial, {"ok": True}, pending, completed, completed, completed])
 
         def fake_run(cmd, input=b"", capture_output=True, timeout=15):

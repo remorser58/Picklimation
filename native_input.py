@@ -19,6 +19,10 @@ USER: Final = (r"(?:^|[./:_-])(?:user(?:[_-]?(?:message|prompt))?|outgoing[_-]?m
 MESSAGE: Final = r"(?:^|[./:_-])(?:message|bubble|chat|메시지)(?:[_-]?(?:text|body|content))?(?:[._-][0-9]+)?$"
 
 
+RESPONSE_DONE: Final = ("completed", "complete", "done", "responsecomplete", "responsecompleted",
+                        "답변완료", "응답완료", "생성완료", "답변생성완료")
+
+
 class _TextRows(TypedDict):
     texts: list[str]
     buttons: list[str]
@@ -29,7 +33,7 @@ class Transcript(_TextRows, total=False):
     has_draft: bool
     turns: list[list[str]] | None
     finished: bool
-    generating: bool
+    busy: bool
     assistant_texts: list[str]
     message_texts: list[str]
 
@@ -38,6 +42,7 @@ class AndroidScreen(_TextRows):
     app_open: bool
     has_composer: bool
     busy: bool
+    finished: bool
     turns: list[list[str]]
     assistant_texts: list[str]
     message_texts: list[str]
@@ -63,7 +68,7 @@ def android_screen(root: ET.Element, package: str) -> AndroidScreen:
     packages = {node.get("package") for node in root.iter("node") if node.get("package")}
     screen: AndroidScreen = {
         "app_open": packages == {package}, "has_composer": False, "texts": [], "buttons": [],
-        "assistant_texts": [], "message_texts": [], "turns": [], "labels": [], "busy": False,
+        "assistant_texts": [], "message_texts": [], "turns": [], "labels": [], "busy": False, "finished": False,
         "composer_bounds": None, "send_bounds": None, "composer_id": None, "composer_text": "",
         "composer_focused": False,
     }
@@ -99,6 +104,9 @@ def android_screen(root: ET.Element, package: str) -> AndroidScreen:
         elif text:
             screen["texts"].append(text)
             if re.search(ASSISTANT, name, re.I):
+                # Only state attached to this message may certify the final text.
+                state = node.get("state-description") or node.get("stateDescription") or desc
+                screen["finished"] = folded(state) in RESPONSE_DONE and node.get("busy") != "true"
                 screen["assistant_texts"].append(value)
                 screen["turns"].append(["assistant", value])
             elif re.search(USER, name, re.I):
@@ -139,7 +147,7 @@ def new_rows(before: Transcript, current: Transcript) -> list[list[str]] | None:
 
 def reply(before: Transcript, current: Transcript, prompt: str) -> str | None:
     """Accept a completed assistant message paired with this exact outgoing turn."""
-    if (not prompt.strip() or current.get("finished") is not True or current.get("generating")
+    if (not prompt.strip() or current.get("finished") is not True or current.get("busy")
             or not current.get("has_composer") or current.get("has_draft")):
         return None
     rows = new_rows(before, current)
@@ -152,12 +160,11 @@ def reply(before: Transcript, current: Transcript, prompt: str) -> str | None:
 
 
 class Reply:
-    """Observe ordered turns and bind generation events to the acknowledged question."""
+    """Stability confirms a final message. It never establishes completion on its own."""
 
     def __init__(self, before: Transcript, prompt: str) -> None:
         self.before = before
         self.prompt = prompt
-        self.generated = False
         self.acknowledged = False
         self.candidate = ""
         self.stable = 0
@@ -171,15 +178,7 @@ class Reply:
         if rows[0] != ["user", self.prompt] or (len(rows) == 2 and rows[1][0] != "assistant"):
             return "uncertain", None
         self.acknowledged = True
-        if snap.get("generating"):
-            self.generated = True
-            self.stable = 0
-            return None
-        if snap.get("has_draft") or not snap.get("has_composer"):
-            self.stable = 0
-            return None
-        evidence: Transcript = {**snap, "finished": self.generated or snap.get("finished", False)}
-        answer = reply(self.before, evidence, self.prompt)
+        answer = reply(self.before, snap, self.prompt)
         if answer is None:
             self.stable = 0
             return None

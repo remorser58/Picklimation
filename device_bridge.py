@@ -249,6 +249,7 @@ class DeviceBridge:
             "blocked": blocked, "spend": None,
             "send": native_input.SEND, "chat": native_input.CHAT, "foreign": native_input.FOREIGN,
             "assistant": native_input.ASSISTANT, "user": native_input.USER, "message": native_input.MESSAGE,
+            "completed": native_input.RESPONSE_DONE,
         }
         rendered = native_jxa.JXA.replace("%CONFIG%", json.dumps(config))
         timeout = 20 if action == "send" else 15
@@ -453,16 +454,16 @@ class DeviceBridge:
                 for row in turns)):
             raise DeviceError("device_protocol_error")
         texts, buttons = raw["texts"], raw.get("buttons", [])
-        generating = (any(raw.get(k) for k in ("busy", "streaming", "generating", "partial"))
-                      or any(raw.get(k) is False for k in ("complete", "done", "is_final"))
-                      or any(native_input.folded(b) in BUSY_CONTROLS for b in buttons))
+        busy = (any(raw.get(k) for k in ("busy", "streaming", "generating", "partial"))
+                or any(raw.get(k) is False for k in ("complete", "done", "is_final"))
+                or any(native_input.folded(b) in BUSY_CONTROLS for b in buttons))
         draft = raw.get("has_draft", False) or raw.get("composer_text", "") != entered
         code, ready, approval = classify_texts(
             [*texts, *buttons, *raw.get("labels", []), *raw.get("assistant_texts", [])],
             has_composer=raw["has_composer"] and not draft and raw.get("ready", True),
             app_open=raw["app_open"] and raw.get("in_foreground", True) and raw.get("has_window", True),
             logged_in=raw.get("logged_in", True),
-            busy=generating,
+            busy=busy,
         )
         for button in buttons:
             label = native_input.folded(button)
@@ -473,7 +474,7 @@ class DeviceBridge:
             "ready": ready, "code": code, "provider": "picklimation", "transport": self.target.transport,
             "has_composer": raw["has_composer"], "approval_prompt": approval, "texts": texts[-20:],
             "buttons": buttons[:20], "has_draft": draft,
-            "turns": turns, "generating": generating, "finished": raw.get("finished") is True,
+            "turns": turns, "busy": code == "device_provider_busy", "finished": raw.get("finished") is True,
         }
         if "assistant_texts" in raw:
             seen["assistant_texts"] = raw["assistant_texts"][-20:]
@@ -496,7 +497,7 @@ class DeviceBridge:
         seen = self._observe_turn()
         seen.pop("turns", None)
         seen.pop("finished", None)
-        seen.pop("generating", None)
+        seen.pop("busy", None)
         return seen
 
     def _observe_turn(self) -> _Observation:
@@ -655,8 +656,6 @@ class DeviceBridge:
                 raise DeviceError(snap["code"])
             if any(before.get(k) != snap.get(k) for k in ("pid", "composer_id")):
                 raise DeviceError("device_unavailable")
-            if snap["code"] == "device_provider_busy" and not snap.get("generating"):
-                snap["has_composer"] = False
             result = tracker.observe(snap)
             if result is not None:
                 outcome, answer = result
@@ -705,6 +704,8 @@ class DeviceBridge:
                 self._write_receipt({**identity, "state": "finished", "outcome": "completed", "output": candidate})
                 return "completed", candidate
         except DeviceError as exc:
+            if phase == "reply":
+                return "uncertain", None
             if exc.code == "quota_exhausted":
                 return "quota_exhausted", None
             if exc.code == "login_required":

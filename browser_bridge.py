@@ -606,7 +606,7 @@ class BrowserBridge:
             "transport": self.target.transport,
             "url": url,
             **({} if public else {"turns": raw.get("turns"), "guards": raw.get("guards", []),
-                                  "finished": raw.get("finished") is True, "generating": raw.get("busy") is True}),
+                                  "finished": raw.get("finished") is True, "busy": code == "browser_provider_busy"}),
             "title": raw.get("title", ""),
             "has_composer": bool(raw.get("has_composer")),
             "approval_prompt": approval,
@@ -741,14 +741,10 @@ class BrowserBridge:
                     snap = self._snapshot()
                 except BrowserError:
                     return "uncertain", None
-                if snap["code"] in ("quota_exhausted", "login_required"):
-                    return snap["code"], None
                 if time.monotonic() >= deadline or (cancel_event is not None and cancel_event.is_set()):
                     return "uncertain", None
                 if snap["code"] not in ("ready", "browser_provider_busy") or snap["url"] != before["url"]:
                     return "uncertain", None
-                if snap["code"] == "browser_provider_busy" and not snap.get("generating"):
-                    snap["has_composer"] = False
                 result = reply.observe(snap)
                 if result is not None:
                     outcome, output = result

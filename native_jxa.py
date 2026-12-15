@@ -45,6 +45,8 @@ function screen(proc) {
       view.texts.push(text);
       const id = String(attr(el, "AXIdentifier") || "");
       if (assistant.test(id)) {
+        const state = String(attr(el, "AXValueDescription") || "");
+        view.finished = cfg.completed.includes(folded(state)) && !attr(el, "AXBusy");
         view.assistant_texts.push(text);
         view.turns.push(["assistant", text]);
       } else if (user.test(id)) view.turns.push(["user", text]);

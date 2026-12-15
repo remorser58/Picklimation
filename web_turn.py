@@ -24,7 +24,7 @@ class Observation(Summary, native_input.Transcript, total=False):
 
 # Inspect only chat controls, messages and active notices. Marketing copy and
 # historical messages are neither approval prompts nor assistant responses.
-_SURFACE = r"""
+_SURFACE = r"""() => {
   const visible = el => {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
@@ -63,38 +63,38 @@ _SURFACE = r"""
   const status = last?.getAttribute('data-status');
   const failed = ['failed', 'cancelled', 'error', 'interrupted'].includes(status);
   const streaming = last?.matches('[data-streaming="true"], [data-status="streaming"], [data-status="in_progress"]');
-  const finished = !failed && !streaming && ['complete', 'completed', 'done'].includes(status);
-  const revision = JSON.stringify([location.href, turns, guards]);
+  const finished = turns.at(-1)?.[0] === 'assistant' && !failed && !streaming &&
+    ['complete', 'completed', 'done'].includes(status);
+  return {field, button:send[0], value, composer, busy:busy || !!streaming, failed, finished,
+          turns, guards, buttons:buttons.map(label), revision:JSON.stringify([location.href, turns, guards])};
+}
 """.replace("%CHAT%", json.dumps(native_input.CHAT)).replace("%FOREIGN%", json.dumps(native_input.FOREIGN))
 
-INSPECT = r"() => {" + _SURFACE + r"""
-  return {app_open:true, has_composer:!!composer, busy:busy || !!streaming, failed, draft:!!value(), finished,
-          url:location.href, title:document.title, turns, guards,
-          texts:turns.map(t => t[1]), buttons:buttons.map(label)};
+INSPECT = r"() => { const read = " + _SURFACE + r""";
+  const {composer, busy, failed, value, finished, turns, guards, buttons} = read();
+  return {app_open:true, has_composer:!!composer, busy, failed, draft:!!value(), finished,
+          url:location.href, title:document.title, turns, guards, texts:turns.map(t => t[1]), buttons};
 }"""
 
-SEND = r"promptText => {" + _SURFACE + r"""
-  if (!composer || busy || value() || revision !== promptText.revision)
-    return {ok:false, code:'browser_page_changed'};
+SEND = r"promptText => { const read = " + _SURFACE + r""";
+  const start = read();
+  const {field, button} = start;
+  const unchanged = (view, expected) => view.composer && !view.busy && !view.failed &&
+    view.revision === promptText.revision && view.field === field && view.button === button &&
+    view.value() === expected && location.href === promptText.url;
+  const refused = {ok:false, code:'browser_page_changed'};
+  if (!unchanged(start, '')) return refused;
   const prompt = promptText.text;
   field.focus();
-  if (!isChat() || document.activeElement !== field || !scope.contains(field) || value() ||
-      all(document, noticeSelector).length || location.href !== promptText.url)
-    return {ok:false, code:'browser_page_changed'};
+  if (document.activeElement !== field || !unchanged(read(), '')) return refused;
   if (field.isContentEditable) field.textContent = prompt;
   else {
     const proto = field.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, prompt);
   }
   field.dispatchEvent(new InputEvent('input', {bubbles:true, data:prompt, inputType:'insertText'}));
-  const button = send[0];
-  if (!isChat() || document.activeElement !== field || !scope.contains(field) || !scope.contains(button) ||
-      !field.isConnected || !button.isConnected || !visible(button) || button.disabled ||
-      button.getAttribute('aria-disabled') === 'true' || value() !== prompt ||
-      label(button) !== guards[notices.length + buttons.indexOf(button)] ||
-      location.href !== promptText.url || all(document, noticeSelector).length ||
-      JSON.stringify([...all(scope, 'button, [role="button"]').map(label), ...inline().map(text)]) !== JSON.stringify(guards))
-    return {ok:false, code:'browser_page_changed'};
+  if (document.activeElement !== field || !unchanged(read(), prompt) || button.disabled ||
+      button.getAttribute('aria-disabled') === 'true') return refused;
   button.click();
   return {ok:true};
 }"""

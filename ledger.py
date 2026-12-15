@@ -403,15 +403,16 @@ class Ledger:
         require(account in self.worker_accounts(model), "unknown_account", 404)
         with self.tx() as db:
             now = int(self.clock())
-            self._expire(db, now)
-            if pause:
-                self._enable_account_controls(db)
-                self._hold_account(db, account, "manual")
-            else:
+            # Resume only the prior hold. Expiry can discover a new uncertain delivery.
+            if not pause:
                 db.execute("DELETE FROM account_holds WHERE account=?", (account,))
                 if db.execute("PRAGMA user_version").fetchone()[0] == 2:
                     db.execute("UPDATE hold SET reason=NULL WHERE model=? AND reason IN "
                                "('login_required','quota_exhausted')", (model,))
+            self._expire(db, now)
+            if pause:
+                self._enable_account_controls(db)
+                self._hold_account(db, account, "manual")
             result = self._accounts(db, model, now)[account]
         if not pause:
             self.rouse()
@@ -437,11 +438,11 @@ class Ledger:
         require(model in MODELS, "unknown_model")
         with self.tx() as db:
             now = int(self.clock())
+            if not pause:
+                db.execute("UPDATE hold SET reason=NULL WHERE model=?", (model,))
             self._expire(db, now)
             if pause:
                 self._route_hold(db, model, "manual")
-            else:
-                db.execute("UPDATE hold SET reason=NULL WHERE model=?", (model,))
             result = self._usage(db, model, now, self._accounts(db, model, now))
         if not pause:
             self.rouse()

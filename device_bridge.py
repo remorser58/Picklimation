@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 
 from ledger import DEFAULT_ACCOUNT, OUTPUT_BYTES, valid_account
 import native_input
+import native_jxa
 
 
 APP_NAME = "Pickle"
@@ -247,9 +248,9 @@ class DeviceBridge:
             "pid": (before or {}).get("pid"), "title": (before or {}).get("window_title"),
             "blocked": blocked, "spend": None,
             "send": native_input.SEND, "chat": native_input.CHAT, "foreign": native_input.FOREIGN,
-            "assistant": native_input.ASSISTANT, "message": native_input.MESSAGE,
+            "assistant": native_input.ASSISTANT, "user": native_input.USER, "message": native_input.MESSAGE,
         }
-        rendered = native_input.JXA.replace("%CONFIG%", json.dumps(config))
+        rendered = native_jxa.JXA.replace("%CONFIG%", json.dumps(config))
         timeout = 20 if action == "send" else 15
         with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True,
                                          dir=self.state_dir) as tmp:
@@ -319,18 +320,42 @@ class DeviceBridge:
         self._check_remote(result)
         if result is not envelope:
             self._check_remote(envelope)
-        if tool_name == "screen_read" and "messages" in result:
-            rows = result["messages"]
-            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                raise DeviceError("device_protocol_error")
-            replies = [row for row in rows if row.get("role") == "assistant"]
-            result["assistant_texts"] = [row.get("text", row.get("content")) for row in replies]
-            if replies and (replies[-1].get("status") in ("streaming", "partial", "in_progress")
-                            or replies[-1].get("complete") is False):
-                result["busy"] = True
+        if tool_name == "screen_read":
+            self._read_transcript(result)
         if tool_name != "screen_read" and not any(result.get(k) is True for k in ("ok", "sent", "success")):
             raise DeviceError("device_protocol_error")
         return result
+
+    @staticmethod
+    def _read_transcript(result: dict) -> None:
+        """Only message records can identify a remote speaker and a final reply."""
+        result.pop("turns", None)
+        result.pop("finished", None)
+        if "messages" not in result:
+            return
+        rows = result["messages"]
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise DeviceError("device_protocol_error")
+        turns = [[row.get("role"), row.get("text", row.get("content"))] for row in rows]
+        if not all(isinstance(v, str) for row in turns for v in row):
+            raise DeviceError("device_protocol_error")
+        result["turns"] = turns
+        result["assistant_texts"] = [text for role, text in turns if role == "assistant"]
+        if not rows or rows[-1]["role"] != "assistant":
+            return
+        last = rows[-1]
+        status = last.get("status")
+        flags = [last[k] for k in ("complete", "is_final", "done") if k in last]
+        if any(type(value) is not bool for value in flags) or status not in (
+                None, "completed", "complete", "done", "streaming", "partial", "in_progress"):
+            raise DeviceError("device_protocol_error")
+        if any(type(last[k]) is not bool for k in ("streaming", "partial", "generating") if k in last):
+            raise DeviceError("device_protocol_error")
+        if (status in ("streaming", "partial", "in_progress") or False in flags
+                or any(last.get(k) for k in ("streaming", "partial", "generating"))):
+            result["busy"] = True
+        elif status is not None or True in flags:
+            result["finished"] = True
 
     def _droidpod_call(self, tool_name: str, arguments: dict | None = None, timeout: int = 15) -> _ToolResult:
         url = self.target.droidpod_url
@@ -422,16 +447,22 @@ class DeviceBridge:
                 or any(not isinstance(raw[k], list) or any(not isinstance(s, str) for s in raw[k])
                        for k in lists if k in raw)):
             raise DeviceError("device_protocol_error")
+        turns = raw.get("turns")
+        if turns is not None and (not isinstance(turns, list) or any(
+                not isinstance(row, list) or len(row) != 2 or not all(isinstance(v, str) for v in row)
+                for row in turns)):
+            raise DeviceError("device_protocol_error")
         texts, buttons = raw["texts"], raw.get("buttons", [])
+        generating = (any(raw.get(k) for k in ("busy", "streaming", "generating", "partial"))
+                      or any(raw.get(k) is False for k in ("complete", "done", "is_final"))
+                      or any(native_input.folded(b) in BUSY_CONTROLS for b in buttons))
         draft = raw.get("has_draft", False) or raw.get("composer_text", "") != entered
         code, ready, approval = classify_texts(
             [*texts, *buttons, *raw.get("labels", []), *raw.get("assistant_texts", [])],
             has_composer=raw["has_composer"] and not draft and raw.get("ready", True),
             app_open=raw["app_open"] and raw.get("in_foreground", True) and raw.get("has_window", True),
             logged_in=raw.get("logged_in", True),
-            busy=(any(raw.get(k) for k in ("busy", "streaming", "generating", "partial"))
-                  or any(raw.get(k) is False for k in ("complete", "done", "is_final"))
-                  or any(native_input.folded(b) in BUSY_CONTROLS for b in buttons)),
+            busy=generating,
         )
         for button in buttons:
             label = native_input.folded(button)
@@ -442,6 +473,7 @@ class DeviceBridge:
             "ready": ready, "code": code, "provider": "picklimation", "transport": self.target.transport,
             "has_composer": raw["has_composer"], "approval_prompt": approval, "texts": texts[-20:],
             "buttons": buttons[:20], "has_draft": draft,
+            "turns": turns, "generating": generating, "finished": raw.get("finished") is True,
         }
         if "assistant_texts" in raw:
             seen["assistant_texts"] = raw["assistant_texts"][-20:]
@@ -453,7 +485,6 @@ class DeviceBridge:
                 seen["pid"] = raw["pid"]
         elif self.target.droidpod_url:
             seen["via"] = "droidpod"
-            seen["has_roles"] = "messages" in raw
         else:
             seen.update(via="adb", in_foreground=raw["app_open"], composer_bounds=raw["composer_bounds"],
                         send_bounds=raw["send_bounds"], composer_id=raw.get("composer_id"),
@@ -461,7 +492,14 @@ class DeviceBridge:
         return seen
 
     def observe(self) -> _Observation:
-        """Read visible UI state without typing, disclosing drafts or confirming actions."""
+        """Return the bounded public view without the internal conversation history."""
+        seen = self._observe_turn()
+        seen.pop("turns", None)
+        seen.pop("finished", None)
+        seen.pop("generating", None)
+        return seen
+
+    def _observe_turn(self) -> _Observation:
         if self.target.transport == "macos":
             if not macos_app_exists(self.target.app_path):
                 return {"ready": False, "code": "device_app_not_installed", "provider": "picklimation",
@@ -605,32 +643,25 @@ class DeviceBridge:
         self._adb_cmd("shell", "input", "tap", str(send[0]), str(send[1]))
 
     def _reply(self, prompt: str, before: _Observation, turn: _Turn) -> str:
-        last = None
-        stable = 0
+        tracker = native_input.Reply(before, prompt)
         while True:
             turn.check()
             time.sleep(min(0.6, max(0, turn.deadline - time.monotonic())))
             turn.check()
-            snap = self.observe()
+            snap = self._observe_turn()
             turn.check()
-            if snap["code"] == "device_provider_busy":
-                stable = 0
-                continue
-            if not snap["ready"] or snap["code"] != "ready":
+            if snap["code"] not in ("ready", "device_provider_busy"):
                 raise DeviceError(snap["code"])
             if any(before.get(k) != snap.get(k) for k in ("pid", "composer_id")):
                 raise DeviceError("device_unavailable")
-            candidate = native_input.reply(before, snap, prompt)
-            if not candidate:
-                stable = 0
-                continue
-            if "\0" in candidate or len(candidate.encode()) > OUTPUT_BYTES:
-                raise DeviceError("device_protocol_error")
-            frame = (candidate, snap)
-            stable = stable + 1 if frame == last else 1
-            if stable == 3:
-                return candidate
-            last = frame
+            if snap["code"] == "device_provider_busy" and not snap.get("generating"):
+                snap["has_composer"] = False
+            result = tracker.observe(snap)
+            if result is not None:
+                outcome, answer = result
+                if outcome != "completed" or not answer or "\0" in answer or len(answer.encode()) > OUTPUT_BYTES:
+                    raise DeviceError("device_protocol_error")
+                return answer
 
     def ask(self, job_id: str, prompt: str, wait: int = 120,
             cancel_event: threading.Event | None = None) -> tuple[str, str | None]:
@@ -653,7 +684,7 @@ class DeviceBridge:
                 turn.check()
                 if self.target.transport == "droid" and not self.target.droidpod_url:
                     self._require_ime()
-                before = self.observe()
+                before = self._observe_turn()
                 if not before["ready"] or before["code"] != "ready":
                     raise DeviceError(before["code"])
                 turn.check()

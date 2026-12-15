@@ -1,4 +1,4 @@
-# Picklimation · Pickle2api (핔동화)
+# Picklimation · Pickle2api (핔동화 · 핔쫀쿠)
 
 **English** | [한국어](docs/i18n/README.ko.md) | [日本語](docs/i18n/README.ja.md) | [简体中文](docs/i18n/README.zh-CN.md)
 

@@ -1,5 +1,7 @@
 # Pickle2api API (`v0.2.0`)
 
+Check `GET /v1/readiness` before creating a turn. A blocked device can return HTTP 503 without queuing a new job. An identical keyed replay can still retrieve a previous job. A connector reports readiness for 60 seconds after worker activity.
+
 Use base URL `http://127.0.0.1:8085/v1`, owner key `~/.picklimation/owner.key`, and model `pickle2api` (or canonical `picklimation`). Both HTTP listeners speak **HTTP/1.1 keep-alive** and return `X-Should-Retry: false` on errors and `202` pending results.
 
 ## Owner Endpoints (`8085`)

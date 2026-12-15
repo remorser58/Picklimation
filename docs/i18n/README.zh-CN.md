@@ -6,7 +6,7 @@
 
 ## 核心能力
 - **macOS 桌面端 (`--backend macos`)**: 通过 Accessibility (JXA stdin 管道) 控制 `Pickle.app`。
-- **Aside / Chrome CDP 浏览器 (`--backend aside` / `--backend cdp`)**: 复用已登录的 Aside 浏览器配置文件或本机回环 CDP WebSocket 会话连接 `pickle.com`。
+- 浏览器连接为实验功能。官网没有聊天输入框，请通过 `--url` 指定实际聊天页面。本地 ADB 需要在目标设备上选择 ADB Keyboard。
 - **Android / DroidPod (`--backend droid`)**: 支持本地 `adb` 与远程认证 `DroidPod` MCP。
 - **安全门控 (`action_approval_required`)**: 严禁自动点击支付、预订、退订或通话确认弹窗，异常中断时锁定状态避免重复发送。
 

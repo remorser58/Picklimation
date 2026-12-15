@@ -14,18 +14,19 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import socket
 import stat
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
 
+import web_turn
 from device_bridge import classify_texts
 from ledger import DEFAULT_ACCOUNT, valid_account
 
@@ -64,25 +65,14 @@ def aside_command():
     return None
 
 
-def chrome_root():
-    """Return macOS Google Chrome user-data root."""
-    return Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
-
-
-def chrome_tools():
-    """Return macOS Chrome AppleEvents helper binaries, or None off macOS."""
-    if sys.platform != "darwin":
-        return None
-    tools = {name: shutil.which(tool) for name, tool in (("command", "osascript"), ("opener", "open"))}
-    return {name: str(Path(found).absolute()) for name, found in tools.items()} if all(tools.values()) else None
-
-
 def validate_cdp_port(port):
     return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
 
 
 def provider_url(url=None):
-    target = url or DEFAULT_URL
+    target = DEFAULT_URL if url is None else url
+    if not isinstance(target, str) or not target or any(ch.isspace() for ch in target):
+        raise BrowserError("browser_url_refused")
     try:
         parsed = urllib.parse.urlsplit(target)
         path = parsed.path or "/"
@@ -102,82 +92,6 @@ def provider_url(url=None):
         raise BrowserError("browser_url_refused")
     suffix = ("?" + parsed.query) if parsed.query else ""
     return f"https://{parsed.hostname}{path}{suffix}"
-
-
-_JS_INSPECT = r"""() => {
-  const txt = el => (el && (el.innerText || el.textContent || el.value || '')).trim();
-  const visible = el => {
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const s = getComputedStyle(el);
-    return s.display !== 'none' && s.visibility !== 'hidden';
-  };
-  const texts = [];
-  const seen = new Set();
-  for (const el of document.querySelectorAll('main p, main div, main span, article, [role="listitem"], [role="dialog"] *')) {
-    if (!visible(el) || el.children.length > 3) continue;
-    const t = txt(el);
-    if (t && t.length <= 4000 && !seen.has(t)) {
-      seen.add(t);
-      texts.push(t);
-    }
-  }
-  const buttons = [];
-  for (const b of document.querySelectorAll('button, [role="button"], a[role="button"]')) {
-    if (!visible(b)) continue;
-    const label = (b.getAttribute('aria-label') || txt(b)).trim();
-    if (label) buttons.push(label.slice(0, 120));
-  }
-  const composer = [...document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"]')]
-    .find(el => visible(el) && !el.disabled && !el.readOnly);
-  const busy = !!document.querySelector('[aria-busy="true"], [data-testid*="stop"], button[aria-label*="Stop"], button[aria-label*="중지"]');
-  return {
-    app_open: true,
-    has_composer: !!composer,
-    busy,
-    url: location.href,
-    title: document.title || '',
-    texts: texts.slice(-80),
-    buttons: buttons.slice(0, 40)
-  };
-}"""
-
-_JS_SEND = r"""promptText => {
-  const visible = el => {
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
-  };
-  const composer = [...document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"]')]
-    .find(el => visible(el) && !el.disabled && !el.readOnly);
-  if (!composer) return { ok: false, code: 'browser_composer_unavailable' };
-  composer.focus();
-  if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
-    const proto = composer.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc && desc.set) desc.set.call(composer, promptText);
-    else composer.value = promptText;
-    composer.dispatchEvent(new Event('input', { bubbles: true }));
-    composer.dispatchEvent(new Event('change', { bubbles: true }));
-  } else {
-    composer.textContent = promptText;
-    composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
-  }
-  const sendBtn = [...document.querySelectorAll('button, [role="button"]')]
-    .find(b => visible(b) && !b.disabled && /send|submit|전송|보내/i.test((b.getAttribute('aria-label') || b.innerText || '')));
-  if (sendBtn) {
-    sendBtn.click();
-    return { ok: true, method: 'button' };
-  }
-  const form = composer.closest('form');
-  if (form && typeof form.requestSubmit === 'function') {
-    form.requestSubmit();
-    return { ok: true, method: 'form' };
-  }
-  composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-  return { ok: true, method: 'enter' };
-}"""
 
 
 def _read_ws_frame(sock):
@@ -261,30 +175,27 @@ class _CDPSession:
             pages = self._http("GET", "/json/list")
             if not isinstance(pages, list):
                 raise BrowserError("cdp_protocol_error")
-            chosen = next(
-                (
-                    p for p in pages
-                    if isinstance(p, dict)
-                    and p.get("type") == "page"
-                    and isinstance(p.get("url"), str)
-                    and any(h in p["url"] for h in ALLOWED_HOSTS)
-                    and isinstance(p.get("webSocketDebuggerUrl"), str)
-                ),
-                None,
-            )
-            if chosen is None:
-                try:
-                    encoded = urllib.parse.quote(self.url, safe=":/?&=")
-                    chosen = self._http("PUT", f"/json/new?{encoded}")
-                    self._owned_target = True
-                except BrowserError:
-                    chosen = self._http("GET", "/json/new?" + urllib.parse.quote(self.url, safe=":/?&="))
-                    self._owned_target = True
-            ws_url = chosen.get("webSocketDebuggerUrl", "")
-            parsed = urllib.parse.urlsplit(ws_url)
+            candidates = [
+                p for p in pages if isinstance(p, dict) and p.get("type") == "page"
+                and p.get("url") == self.url and isinstance(p.get("webSocketDebuggerUrl"), str)
+            ]
+            if len(candidates) > 1:
+                raise BrowserError("browser_ambiguous_tab")
+            if candidates:
+                chosen = candidates[0]
+            else:
+                encoded = urllib.parse.quote(self.url, safe=":/?&=")
+                chosen = self._http("PUT", f"/json/new?{encoded}")
+                self._owned_target = True
+            if not isinstance(chosen, dict) or not isinstance(chosen.get("webSocketDebuggerUrl"), str):
+                raise BrowserError("cdp_protocol_error")
+            try:
+                parsed = urllib.parse.urlsplit(chosen["webSocketDebuggerUrl"])
+                port = parsed.port or self.cdp_port
+            except ValueError:
+                raise BrowserError("cdp_protocol_error") from None
             if parsed.scheme != "ws" or parsed.hostname not in ("127.0.0.1", "localhost"):
                 raise BrowserError("cdp_protocol_error")
-            port = parsed.port or self.cdp_port
             path = parsed.path or "/"
             if parsed.query:
                 path += "?" + parsed.query
@@ -314,10 +225,10 @@ class _CDPSession:
                 ).decode("ascii")
                 if f"sec-websocket-accept: {expected_accept}".lower() not in head.lower():
                     raise BrowserError("cdp_protocol_error")
-            except BaseException:
-                sock.close()
-                raise
-            self._sock = sock
+                self._sock = sock
+            finally:
+                if self._sock is not sock:
+                    sock.close()
             self._target_id = chosen.get("id")
 
     def call(self, method, params=None, timeout=15):
@@ -355,18 +266,6 @@ class _CDPSession:
             except (OSError, ValueError, UnicodeError, TimeoutError):
                 self.close()
                 raise BrowserError("cdp_unavailable") from None
-
-    def evaluate(self, expr, timeout=15):
-        res = self.call(
-            "Runtime.evaluate",
-            {"expression": f"({expr})()", "returnByValue": True, "awaitPromise": True},
-            timeout=timeout,
-        )
-        exc = res.get("exceptionDetails")
-        if exc:
-            raise BrowserError("browser_page_changed")
-        value = (res.get("result") or {}).get("value")
-        return value if isinstance(value, dict) else {}
 
     def eval_fn(self, fn_src, arg=None, timeout=15):
         call_expr = f"({fn_src})({json.dumps(arg, ensure_ascii=False)})"
@@ -423,6 +322,7 @@ class _AsideSession:
             except OSError:
                 raise BrowserError("aside_unavailable") from None
             self._proc = proc
+            self._buffer = bytearray()
             init = self._rpc_locked(
                 "initialize",
                 {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": PROVIDER, "version": "1"}},
@@ -466,9 +366,17 @@ class _AsideSession:
             raise BrowserError("aside_unavailable") from None
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            line = self._proc.stdout.readline()
-            if not line:
-                raise BrowserError("aside_unavailable")
+            while b"\n" not in self._buffer:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([self._proc.stdout], [], [], left)[0]:
+                    raise BrowserError("browser_timeout")
+                chunk = os.read(self._proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise BrowserError("aside_unavailable")
+                self._buffer.extend(chunk)
+                if len(self._buffer) > MAX_WIRE:
+                    raise BrowserError("aside_protocol_error")
+            line, _, self._buffer = self._buffer.partition(b"\n")
             try:
                 frame = json.loads(line)
             except ValueError:
@@ -564,7 +472,7 @@ class _AsideSession:
                     stream.close()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BrowserTarget:
     transport: str  # "aside" or "cdp"
     account: str = DEFAULT_ACCOUNT
@@ -637,30 +545,53 @@ class BrowserBridge:
                 os.fsync(fp.fileno())
             os.chmod(name, 0o600)
             os.replace(name, self.receipt_path)
+            directory = os.open(self.profile_path, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
             if os.path.exists(name):
                 os.unlink(name)
 
     def _read_receipt(self) -> dict | None:
-        if not self.receipt_path.exists():
-            return None
         try:
-            return json.loads(self.receipt_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            value = json.loads(self.receipt_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return None
+        except (OSError, ValueError):
+            raise BrowserError("browser_receipt_invalid") from None
+        if not isinstance(value, dict) or not isinstance(value.get("job_id"), str):
+            raise BrowserError("browser_receipt_invalid")
+        return value
 
-    def observe(self) -> dict:
-        raw = self._session.eval_fn(_JS_INSPECT, None, timeout=15)
-        if not isinstance(raw, dict):
-            raw = {}
-        texts = [t for t in raw.get("texts", []) if isinstance(t, str)]
-        buttons = [b for b in raw.get("buttons", []) if isinstance(b, str)]
+    def observe(self) -> web_turn.Observation:
+        return self._snapshot(public=True)
+
+    def _snapshot(self, *, public: bool = False) -> web_turn.Observation:
+        raw = self._session.eval_fn(web_turn.INSPECT, None, timeout=15)
+        if (not isinstance(raw, dict) or "texts" not in raw or "has_composer" not in raw
+                or any(type(raw[key]) is not bool for key in ("app_open", "has_composer", "busy", "draft", "finished")
+                       if key in raw)
+                or any(not isinstance(raw[key], list) or not all(isinstance(v, str) for v in raw[key])
+                       for key in ("texts", "buttons", "guards") if key in raw)):
+            raise BrowserError("browser_page_changed")
+        url = raw.get("url", self.url)
+        if provider_url(url) != self.url:
+            raise BrowserError("browser_page_changed")
+        if "turns" in raw and (not isinstance(raw["turns"], list) or any(
+                not isinstance(turn, list) or len(turn) != 2 or not all(isinstance(v, str) for v in turn)
+                for turn in raw["turns"])):
+            raise BrowserError("browser_page_changed")
+        texts, buttons = raw["texts"], raw.get("buttons", [])
         code, ready, approval = classify_texts(
-            [*texts, *buttons],
+            raw.get("guards", [*texts, *buttons]),
             has_composer=bool(raw.get("has_composer")),
             app_open=bool(raw.get("app_open", True)),
             busy=bool(raw.get("busy", False)),
         )
+        if ready and raw.get("draft"):
+            code, ready = "browser_draft_present", False
         if code == "device_composer_unavailable":
             code = "browser_composer_unavailable"
         elif code == "device_provider_busy":
@@ -670,7 +601,9 @@ class BrowserBridge:
             "code": code,
             "provider": PROVIDER,
             "transport": self.target.transport,
-            "url": raw.get("url", self.url),
+            "url": url,
+            **({} if public else {"turns": raw.get("turns"), "guards": raw.get("guards", []),
+                                  "finished": raw.get("finished") is True}),
             "title": raw.get("title", ""),
             "has_composer": bool(raw.get("has_composer")),
             "approval_prompt": approval,
@@ -678,7 +611,7 @@ class BrowserBridge:
             "buttons": buttons[:20],
         }
 
-    def status(self) -> dict:
+    def status(self) -> web_turn.Summary:
         try:
             seen = self.observe()
             return {
@@ -688,15 +621,15 @@ class BrowserBridge:
                 "transport": self.target.transport,
                 "approval_prompt": seen.get("approval_prompt"),
             }
-        except BrowserError as exc:
+        except (BrowserError, OSError) as exc:
             return {
                 "ready": False,
-                "code": exc.code,
+                "code": exc.code if isinstance(exc, BrowserError) else "browser_disconnected",
                 "provider": PROVIDER,
                 "transport": self.target.transport,
             }
 
-    def sight(self) -> dict:
+    def sight(self) -> web_turn.Summary:
         if isinstance(self._session, _AsideSession):
             self._session.run_body("await twoapiTab.bringToFront(); return true;", timeout=5)
         return self.status()
@@ -715,7 +648,15 @@ class BrowserBridge:
         except BrowserError:
             return False
 
-    def control(self, action: str) -> dict:
+    def control(self, action: str) -> web_turn.Observation:
+        if not self._turn.acquire(blocking=False):
+            raise BrowserError("browser_provider_busy")
+        try:
+            return self._navigate(action)
+        finally:
+            self._turn.release()
+
+    def _navigate(self, action: str) -> web_turn.Observation:
         allowed = ("open_app", "refresh", "scroll_up", "scroll_down")
         if action not in allowed:
             raise BrowserError("device_action_forbidden")
@@ -731,25 +672,30 @@ class BrowserBridge:
                 self._session.eval_fn("() => { window.scrollBy(0, -480); return true; }", None, timeout=10)
             elif action == "scroll_down":
                 self._session.eval_fn("() => { window.scrollBy(0, 480); return true; }", None, timeout=10)
-        except BrowserError:
-            raise
-        except Exception:
-            raise BrowserError("device_unavailable") from None
+        except OSError:
+            raise BrowserError("browser_disconnected") from None
         return self.observe()
 
     def ask(self, job_id: str, prompt: str, wait: int = 120,
             cancel_event: threading.Event | None = None) -> tuple[str, str | None]:
         """Deliver one prompt with a private single-send receipt over Aside MCP or Chrome CDP."""
+        deadline = time.monotonic() + max(1, wait)
         if not self._turn.acquire(blocking=False):
             return "failed", None
         try:
-            existing = self._read_receipt()
+            try:
+                existing = self._read_receipt()
+            except BrowserError:
+                return "uncertain", None
+            fingerprint = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
             if existing and existing.get("job_id") == job_id:
+                if existing.get("fingerprint") != fingerprint or existing.get("binding") != self.binding_id():
+                    return "uncertain", None
                 if existing.get("outcome") == "completed" and existing.get("output"):
                     return "completed", existing["output"]
                 return "uncertain", None
             try:
-                before = self.observe()
+                before = self._snapshot()
             except BrowserError as exc:
                 if exc.code in ("login_required", "quota_exhausted"):
                     return exc.code, None
@@ -759,50 +705,54 @@ class BrowserBridge:
                 if code in ("quota_exhausted", "login_required"):
                     return code, None
                 return "failed", None
-            baseline = list(before.get("texts", []))
-            self._write_receipt({"job_id": job_id, "state": "dispatched", "started_at": int(time.time())})
+            if time.monotonic() >= deadline or (cancel_event is not None and cancel_event.is_set()):
+                return "failed", None
+            reply = web_turn.Reply(before, prompt)
+            revision = json.dumps([before["url"], before["turns"], before["guards"]],
+                                  ensure_ascii=False, separators=(",", ":"))
+            identity = {"job_id": job_id, "fingerprint": fingerprint, "binding": self.binding_id()}
+            claim = self.profile_path / (".sent-" + hashlib.sha256(job_id.encode()).hexdigest())
             try:
-                sent = self._session.eval_fn(_JS_SEND, prompt, timeout=15)
+                claim.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                return "uncertain", None
+            self._write_receipt({**identity, "state": "dispatched", "started_at": int(time.time())})
+            try:
+                sent = self._session.eval_fn(web_turn.SEND, {
+                    "text": prompt, "revision": revision, "url": before["url"],
+                }, timeout=15)
             except BrowserError as exc:
                 if exc.code == "browser_composer_unavailable":
                     return "failed", None
                 return "uncertain", None
-            if not isinstance(sent, dict) or not sent.get("ok"):
-                return ("failed", None) if (sent or {}).get("code") == "browser_composer_unavailable" else ("uncertain", None)
+            if not isinstance(sent, dict) or sent.get("ok") is not True:
+                if isinstance(sent, dict) and sent.get("code") in ("browser_composer_unavailable", "browser_page_changed"):
+                    return "failed", None
+                return "uncertain", None
 
-            deadline = time.monotonic() + max(1, wait)
-            last_candidate = None
-            stable = 0
             while time.monotonic() < deadline:
                 if cancel_event is not None and cancel_event.is_set():
                     return "uncertain", None
                 time.sleep(0.5)
                 try:
-                    snap = self.observe()
+                    snap = self._snapshot()
                 except BrowserError:
                     return "uncertain", None
                 if snap["code"] in ("quota_exhausted", "login_required"):
                     return snap["code"], None
+                if time.monotonic() >= deadline or (cancel_event is not None and cancel_event.is_set()):
+                    return "uncertain", None
                 if snap["code"] == "action_approval_required":
                     return "uncertain", None
-                current = [t for t in snap.get("texts", []) if t and t.strip()]
-                added = current[len(baseline):] if current[:len(baseline)] == baseline else [
-                    t for t in current if t not in set(baseline) and t != prompt
-                ]
-                if snap["code"] == "browser_provider_busy":
-                    stable = 0
-                    continue
-                if added:
-                    candidate = "\n".join(added)
-                    if candidate == last_candidate:
-                        stable += 1
-                        if stable >= 2:
-                            self._write_receipt({"job_id": job_id, "state": "finished",
-                                                 "outcome": "completed", "output": candidate})
-                            return "completed", candidate
-                    else:
-                        last_candidate = candidate
-                        stable = 0
+                result = reply.observe(snap)
+                if result is not None:
+                    outcome, output = result
+                    if outcome == "completed":
+                        self._write_receipt({**identity, "state": "finished",
+                                             "outcome": outcome, "output": output})
+                    return result
+            return "uncertain", None
+        except (OSError, UnicodeError):
             return "uncertain", None
         finally:
             self._turn.release()

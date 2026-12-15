@@ -1,8 +1,6 @@
 """Optional Pickle2api entry points, interactive discovery/setup and local discovery surface."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import errno
-import fcntl
 import http.client
 import json
 import os
@@ -13,8 +11,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 
+import targets
 from ledger import DEFAULT_ACCOUNT, MAX_ACCOUNTS, MODELS, VERSION, is_device_transport, require, valid_account
 
 MODEL = MODELS[0]
@@ -24,9 +22,13 @@ DEFAULT_PORT = 8085
 CONFIG_NAME = "api-product.json"
 REPO_URL = "https://github.com/remorser58/Picklimation"
 
-SIGNED_IN = ("ready", "device_provider_busy", "browser_provider_busy", "action_approval_required")
+WORKER_FRESH_SECONDS = 60  # Allow two full 25-second reserve waits and scheduling time.
 
 SESSION_HELP = {
+    "browser_composer_unavailable": "현재 페이지에 채팅 입력창과 전송 버튼이 없습니다. 앱 소개 페이지 대신 대화 URL을 지정하거나 기기 연결을 사용하세요.",
+    "browser_draft_present": "선택한 채팅의 작성 중인 내용을 저장하거나 지운 뒤 다시 확인하세요.",
+    "connector_requires_worker": "커넥터에서 작업 예약을 시작한 뒤 status를 다시 확인하세요.",
+    "adb_unicode_input_required": "대상 기기에서 ADB Keyboard를 선택하거나 DroidPod를 사용하세요.",
     "aside_missing": "Aside CLI를 찾을 수 없습니다. Aside를 설치하거나 PATH 또는 ~/.local/bin/aside를 확인하세요.",
     "aside_unavailable": "Aside에 연결할 수 없습니다. Aside 앱을 실행한 뒤 다시 시작하세요.",
     "aside_profile_disconnected": "Aside에서 선택한 프로필 창을 연 뒤 다시 시작하세요.",
@@ -110,13 +112,17 @@ def readiness(db):
                          default=reply_seen)
         state["device_accounts"] = profiles
     else:
-        ready = seen.get("worker_seen_at") is not None
-        state = {"ready": ready, "code": "ready" if ready else "connector_requires_worker",
-                 "provider": MODEL, "transport": route}
+        live = [] if quota["paused"] else seen.get("ready_accounts", [])
+        state = {"ready": bool(live), "code": "ready" if live else "connector_requires_worker",
+                 "provider": MODEL, "transport": route, "ready_accounts": live}
     result = {"object": ALIAS + ".readiness", **state,
               "provider_live_verified": reply_seen is not None, "reply_seen_at": reply_seen}
     if quota["paused"]:
         result.update(ready=False, code=quota["paused"])
+    if not result["ready"]:
+        import server
+        code = result["code"]
+        result["hint"] = SESSION_HELP.get(code) or server.HINTS.get(code, "계정과 연결 상태를 확인하세요.")
     result["active_jobs"] = quota["active"]
     result["version"] = VERSION
     return result
@@ -174,8 +180,8 @@ def discover_macos_app(custom_path=None):
     from device_bridge import DEFAULT_MACOS_APP, macos_app_exists
     if sys.platform != "darwin":
         return None
-    candidates = [custom_path] if custom_path else []
-    candidates += [DEFAULT_MACOS_APP, str(Path.home() / "Applications" / "Pickle.app")]
+    candidates = [custom_path] if custom_path else [
+        DEFAULT_MACOS_APP, str(Path.home() / "Applications" / "Pickle.app")]
     for candidate in candidates:
         if candidate and macos_app_exists(candidate):
             return candidate
@@ -201,28 +207,6 @@ def aside_listing():
         return []
 
 
-def chrome_listing():
-    """Google Chrome profiles on macOS as [(directory, label, scripted)]."""
-    from browser_bridge import CHROME_PROFILE, chrome_root, chrome_tools
-    if not chrome_tools():
-        return []
-    root, rows = chrome_root(), []
-    try:
-        known = json.loads((root / "Local State").read_text(encoding="utf-8"))["profile"]["info_cache"]
-        for directory in sorted(known, key=lambda name: (name != "Default", len(name), name)):
-            if not CHROME_PROFILE.fullmatch(directory) or not isinstance(known[directory], dict):
-                continue
-            try:
-                settings = json.loads((root / directory / "Preferences").read_text(encoding="utf-8"))
-                scripted = settings.get("browser", {}).get("allow_javascript_apple_events") is True
-            except (OSError, ValueError, KeyError, TypeError):
-                scripted = False
-            rows.append((directory, str(known[directory].get("name") or directory)[:60], scripted))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return []
-    return rows
-
-
 def cdp_listing(ports=(9222, 9223)):
     """Discover local loopback CDP endpoints on standard debugging ports as [(port, summary)]."""
     found = []
@@ -233,9 +217,10 @@ def cdp_listing(ports=(9222, 9223)):
             res = conn.getresponse()
             if res.status == 200:
                 info = json.loads(res.read(16384).decode("utf-8"))
-                found.append((port, str(info.get("Browser") or "Chromium")[:60]))
-        except (OSError, http.client.HTTPException, ValueError, UnicodeError):
-            pass
+                if isinstance(info, dict) and isinstance(info.get("Browser"), str) and info["Browser"]:
+                    found.append((port, info["Browser"][:60]))
+        except (OSError, http.client.HTTPException, ValueError):
+            continue
         finally:
             conn.close()
     return found
@@ -248,61 +233,22 @@ def session_profiles(config):
     sessions = {}
     for kind, pattern in (("aside", ASIDE_PROFILE), ("chrome", CHROME_PROFILE)):
         chosen = config.get(kind + "_profiles", {})
-        if (not isinstance(chosen, dict) or not set(chosen) <= names or set(chosen) & set(sessions)
-                or not all(isinstance(v, str) and pattern.fullmatch(v) for v in chosen.values())
-                or len(set(chosen.values())) != len(chosen)):
+        if (not isinstance(chosen, dict) or not set(chosen) <= names
+                or not all(isinstance(v, str) and pattern.fullmatch(v) for v in chosen.values())):
             raise SystemExit("Invalid signed-in browser profiles configuration.")
-        sessions.update({name: (kind, profile) for name, profile in chosen.items()})
+        if config.get("backend") == ("aside" if kind == "aside" else "cdp"):
+            sessions.update({name: (kind, profile) for name, profile in chosen.items()})
     return sessions
 
 
-def session_states(sessions, cdp_port=9222):
-    """Probe each Aside/CDP session safely without sending a message."""
-    from browser_bridge import BrowserBridge, BrowserError, BrowserTarget
-
-    def look(session):
-        kind, profile = session
-        with tempfile.TemporaryDirectory(prefix="pickle-session-") as scratch:
-            try:
-                target = (
-                    BrowserTarget(transport="aside", aside_profile=profile)
-                    if kind == "aside"
-                    else BrowserTarget(transport="cdp", chrome_profile=profile, cdp_port=cdp_port)
-                )
-                with BrowserBridge(target, Path(scratch).resolve()) as bridge:
-                    return bridge.status()["code"]
-            except BrowserError as exc:
-                return exc.code
-
-    if not sessions:
-        return {}
-    with ThreadPoolExecutor(max_workers=min(4, len(sessions))) as pool:
-        return dict(zip(sessions, pool.map(look, sessions)))
-
-
-def choose_session(account, attached):
-    """Interactive selector for Aside Browser or Chrome CDP profiles."""
-    taken = {session for name, session in attached.items() if name != account}
-    listing = [row for row in (
-        *((("aside", profile), label, usable) for profile, label, usable in aside_listing()),
-        *((("cdp", profile), label, usable) for profile, label, usable in chrome_listing()),
-    ) if row[0] not in taken]
-    if not listing:
-        return attached.get(account)
-    print("이미 로그인된 브라우저 프로필을 찾습니다.", flush=True)
-    states = session_states([session for session, _, usable in listing if usable])
-    signed, others = [], []
-    for session, label, usable in listing:
-        kind, profile = session
-        browser = "Aside" if kind == "aside" else "Chrome CDP"
-        shown = label if label == profile[:8] else f"{label} · {profile[:8] if kind == 'aside' else profile}"
-        code = states.get(session, "aside_profile_disconnected" if kind == "aside" else ("ready" if usable else "cdp_unavailable"))
-        if code in SIGNED_IN:
-            signed.append((session, f"이미 로그인된 {browser} 프로필 사용 · {shown}"))
-        else:
-            others.append((session, f"{browser} 프로필 사용 · {shown} · {code}"))
-    options = [*signed, (None, "프로필 지정 없이 진행"), *others]
-    return choose(f"[{account}] {PRODUCT} 웹 연결 선택", options)
+def choose_session(config: dict) -> str:
+    """List connected profiles without opening tabs in unselected accounts."""
+    taken = set(config.get("aside_profiles", {}).values())
+    options = [(profile, f"{label} · {profile[:8]}") for profile, label, connected in aside_listing()
+               if connected and profile not in taken]
+    if not options:
+        raise SystemExit(SESSION_HELP["aside_profile_disconnected"])
+    return choose("연결할 Aside 프로필 선택", options)
 
 
 def read_config(home):
@@ -346,6 +292,11 @@ def validate_options(config):
     for name in ("dispatch_cap", "account_cap"):
         if config.get(name) is not None and (type(config[name]) is not int or config[name] < 1):
             raise SystemExit(name + " must be a positive whole number.")
+    for flag in ("allow_write", "allow_exec"):
+        if flag in config and type(config[flag]) is not bool:
+            raise SystemExit("Invalid workspace permission: " + flag)
+    if "workspace" in config and not isinstance(config["workspace"], str):
+        raise SystemExit("Pass an absolute workspace path.")
     for group in ("device_accounts", "browser_accounts"):
         if group in config:
             accounts = config[group]
@@ -355,6 +306,9 @@ def validate_options(config):
 
 
 def write_config(home, value):
+    validate_options(value)
+    session_profiles(value)
+    targets.resolve(value)
     encoded = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
     if len(encoded.encode("utf-8")) > 8192:
         raise SystemExit("Invalid 2api settings size.")
@@ -396,9 +350,16 @@ def connection_info(home, config):
     print(f"키 파일   {home / 'owner.key'} (내용은 표시하지 않습니다)")
     if config.get("workspace"):
         print(f"작업 폴더  {config['workspace']}")
+    if config["backend"] == "connector":
+        print("커넥터 작업자가 reserve를 호출해야 요청을 처리할 수 있습니다.")
+    if config["backend"] == "droid" and not config.get("droidpod_url"):
+        print("한국어와 여러 줄을 입력하려면 대상 기기에서 ADB Keyboard를 선택하세요.")
     if config["backend"] in ("aside", "cdp"):
         attached = session_profiles(config)
-        print("웹 URL    " + str(config.get("url") or "https://www.pickle.com/"))
+        print("웹 연결은 실험 기능입니다. 공개 홈페이지에는 채팅 입력창이 없습니다.")
+        print("대화 주소는 --url로 지정하고 실행 후 status에서 준비 상태를 확인하세요.")
+        if config["backend"] == "cdp":
+            print("CDP는 디버깅 포트로 연결합니다. 프로필 이름은 계정 확인을 보장하지 않습니다.")
         if attached:
             print("브라우저   " + ", ".join(f"{k}={v[0]}:{v[1][:12]}" for k, v in attached.items()))
     print(f"계정 관리  python3 {ALIAS}.py manage --home {shlex.quote(str(home))}", flush=True)
@@ -445,28 +406,31 @@ def select_ports(config):
 
 def start_menu(current, config, args):
     """Interactive onboarding helper for choosing backend & session interactively."""
-    if not current and not args.backend:
-        app_found = discover_macos_app(args.app_path)
-        adb_found = discover_adb_devices()
-        aside_found = aside_listing()
-        cdp_found = cdp_listing()
+    if not current and not args.backend and not any((args.aside_profile, args.chrome_profile,
+                                                     args.cdp_port, args.adb_serial, args.droidpod_url, args.app_path)):
+        app = discover_macos_app()
+        devices = discover_adb_devices()
         opts = []
-        if app_found:
-            opts.append(("macos", f"macOS Pickle 앱 직접 제어 ({app_found})"))
-        elif sys.platform == "darwin":
-            opts.append(("macos", "macOS Pickle 앱 직접 제어 (Accessibility)"))
-        if aside_found:
-            opts.append(("aside", f"Aside 브라우저 세션 연결 ({len(aside_found)}개 프로필 감지)"))
-        opts.append(("cdp", f"Chrome CDP 웹 세션 연결 ({len(cdp_found)}개 디버깅 포트 감지)" if cdp_found else "Chrome CDP 웹 세션 연결 (--remote-debugging-port)"))
-        opts.append(("droid", f"Android Pickle 앱 제어 ({len(adb_found)}대 ADB 기기 감지)" if adb_found else "Android Pickle 앱 제어 (ADB / DroidPod)"))
-        opts.append(("connector", "원격 커넥터 / MCP 워커 모드"))
+        if app:
+            opts.append(("macos", f"Pickle 앱 직접 제어 ({app})"))
+        if devices:
+            opts.append(("droid", f"Android Pickle 사용 (연결된 기기 {len(devices)}대)"))
+        opts.append(("connector", "커넥터 / MCP 작업자 연결"))
+        if not devices:
+            opts.append(("droid", "Android 기기 연결 방법 확인"))
+        if sys.platform == "darwin" and not app:
+            opts.append(("macos", "Pickle 앱 설치 경로 확인"))
+        if args.url:
+            opts.extend([("aside", "대화 URL로 Aside 연결 (실험 기능)"),
+                         ("cdp", "대화 URL로 Chrome CDP 연결 (실험 기능)")])
         config["backend"] = choose(PRODUCT + " · 연결 방식 선택", opts)
-    if config["backend"] == "aside":
-        attached = session_profiles(config)
-        if not config.get("aside_profiles", {}).get(DEFAULT_ACCOUNT):
-            chosen = choose_session(DEFAULT_ACCOUNT, attached)
-            if chosen and chosen[0] == "aside":
-                config["aside_profiles"] = {**config.get("aside_profiles", {}), DEFAULT_ACCOUNT: chosen[1]}
+    if config["backend"] == "macos":
+        path = discover_macos_app(config.get("app_path"))
+        if not path:
+            raise SystemExit("Pickle.app을 찾지 못했습니다. --app-path로 설치 경로를 지정하세요.")
+        config["app_path"] = path
+    elif config["backend"] == "aside" and not config.get("aside_profiles", {}).get(DEFAULT_ACCOUNT):
+        config["aside_profiles"] = {**config.get("aside_profiles", {}), DEFAULT_ACCOUNT: choose_session(config)}
     elif config["backend"] == "cdp" and not config.get("cdp_port"):
         cdps = cdp_listing()
         if cdps:
@@ -503,42 +467,40 @@ def read_status(home):
 
 
 def diagnose(home, config):
-    from browser_bridge import aside_command, validate_cdp_port
-    from device_bridge import adb_path, macos_app_exists, osascript_path, validate_droidpod_url
+    from browser_bridge import aside_command
+    from device_bridge import adb_path, macos_app_exists, osascript_path
     connection_info(home, config)
     issues = []
     if not (home / CONFIG_NAME).is_file():
         issues.append("아직 저장된 설정이 없습니다.")
-    backend = config.get("backend")
+    devices = targets.resolve(config)
+    backend = config["backend"]
     if backend == "macos":
         if sys.platform != "darwin" or not osascript_path():
             issues.append("macOS 손쉬운 사용(osascript) 환경이 필요합니다.")
-        elif not macos_app_exists(config.get("app_path")):
-            issues.append("Pickle.app을 찾을 수 없습니다. https://www.pickle.com/download/mac 에서 설치하거나 --app-path로 지정하세요.")
+        for target in devices:
+            if not macos_app_exists(target.app_path):
+                issues.append(f"[{target.account}] 앱을 찾을 수 없습니다. --app-path로 설치 경로를 지정하세요.")
     elif backend == "droid":
-        if config.get("droidpod_url"):
-            if not validate_droidpod_url(config["droidpod_url"]) or not config.get("droidpod_key_file"):
-                issues.append("DroidPod URL과 private 0600 키 파일(--droidpod-key-file)을 확인하세요.")
-        elif not adb_path():
-            issues.append("adb가 없거나 DroidPod 설정이 필요합니다.")
+        serials = {serial for serial, _ in discover_adb_devices()} if any(d.adb_serial for d in devices) else set()
+        for target in devices:
+            if target.droidpod_url:
+                if not Path(target.droidpod_key_file).is_file():
+                    issues.append(f"[{target.account}] DroidPod 키 파일 경로와 권한(0600)을 확인하세요.")
+            elif not adb_path() or target.adb_serial not in serials:
+                issues.append(f"[{target.account}] adb devices에서 선택한 기기의 연결과 USB 디버깅 승인을 확인하세요.")
     elif backend == "aside":
         if not aside_command():
             issues.append(SESSION_HELP["aside_missing"])
         else:
-            profiles = config.get("aside_profiles") or {}
-            if not profiles.get(DEFAULT_ACCOUNT):
-                issues.append("--aside-profile <UUID>를 지정하세요 (`aside host profiles --json`).")
-            else:
-                listing = {pid: conn for pid, _, conn in aside_listing()}
-                for acc, pid in profiles.items():
-                    if not listing.get(pid):
-                        issues.append(f"[{acc}] {SESSION_HELP['aside_profile_disconnected']}")
+            connected = {pid for pid, _, online in aside_listing() if online}
+            for target in devices:
+                if target.aside_profile not in connected:
+                    issues.append(f"[{target.account}] {SESSION_HELP['aside_profile_disconnected']}")
     elif backend == "cdp":
-        port = config.get("cdp_port") or 9222
-        if not validate_cdp_port(port):
-            issues.append("올바른 --cdp-port (1..65535)를 지정하세요.")
-        elif not cdp_listing((port,)):
-            issues.append(f"127.0.0.1:{port} CDP 엔드포인트에 연결할 수 없습니다 ({SESSION_HELP['cdp_unavailable']}).")
+        for target in devices:
+            if not cdp_listing((target.cdp_port,)):
+                issues.append(f"[{target.account}] 127.0.0.1:{target.cdp_port} CDP 연결을 확인하세요.")
     if (home / CONFIG_NAME).is_file():
         import server
         try:
@@ -568,7 +530,8 @@ def manage_accounts(home, config):
             for row in table["data"]:
                 paused = row["paused"]
                 used = str(row["dispatches_5h"]) + "/" + str(row["cap_5h"] or "∞")
-                code = paused or table["paused"] or status["code"]
+                state = status.get("device_accounts", {}).get(row["account"], status)
+                code = paused or table["paused"] or state["code"]
                 action = "상한 확인" if paused == "account_dispatch_cap" else "재개" if paused else "일시정지"
                 options.append((row, f"{row['account']}  {code}  5시간 {used}건  · {action}"))
             selected = choose("연결 상태  " + (table["paused"] or status["code"]), options)
@@ -607,7 +570,7 @@ def main(argv=None):
 
 def run(argv=None):
     import server
-    from browser_bridge import ASIDE_PROFILE, CHROME_PROFILE, DEFAULT_CDP_PORT, validate_cdp_port
+    from browser_bridge import ASIDE_PROFILE, CHROME_PROFILE, validate_cdp_port
     argsv = list(sys.argv[1:] if argv is None else argv)
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     parser = argparse.ArgumentParser(
@@ -628,6 +591,9 @@ def run(argv=None):
     parser.add_argument("--workspace", help="Absolute project folder for local MCP manipulation or connector workers.")
     parser.add_argument("--allow-write", action="store_true")
     parser.add_argument("--allow-exec", action="store_true")
+    parser.add_argument("--require-idle", action="store_true", help="Refuse startup if unfinished jobs exist.")
+    parser.add_argument("--no-workspace", action="store_true", help="Serve without the saved workspace for this run.")
+    parser.add_argument("--public-host", help="Exact host name for the worker listener.")
     parser.add_argument("--port", type=int)
     parser.add_argument("--worker-port", type=int)
     parser.add_argument("--chat-wait", type=int)
@@ -635,6 +601,10 @@ def run(argv=None):
     parser.add_argument("--account-cap", type=int)
     parser.add_argument("--account", help="Worker/device/browser account alias.")
     args = parser.parse_args(argsv)
+    if args.command != "serve" and (args.require_idle or args.public_host or args.no_workspace):
+        parser.error("--require-idle, --public-host and --no-workspace are serve options.")
+    if args.no_workspace and (args.workspace or args.allow_write or args.allow_exec):
+        parser.error("--no-workspace conflicts with workspace options.")
     if args.command == "mcp":
         import client
         if args.home:
@@ -656,38 +626,47 @@ def run(argv=None):
     if args.command in ("account-add", "account-remove"):
         if not args.account or not valid_account(args.account):
             parser.error("Pass --account with a valid lowercase alias.")
-        if current := read_config(home):
-            backend = current.get("backend")
-            if backend in ("macos", "droid", "aside", "cdp") and args.account != DEFAULT_ACCOUNT:
+        if args.account == DEFAULT_ACCOUNT:
+            parser.error("Use setup to configure the default account.")
+        current = read_config(home)
+        if args.command == "account-add":
+            backend = current.get("backend", "connector")
+            for option, required in ((args.aside_profile, "aside"), (args.chrome_profile or args.cdp_port, "cdp"),
+                                     (args.app_path, "macos"), (args.adb_serial or args.droidpod_url or args.droidpod_key_file, "droid")):
+                if option is not None and backend != required:
+                    parser.error(f"현재 연결 방식은 {backend}입니다. {required} 계정은 해당 방식으로 설정한 뒤 추가하세요.")
+            if args.url and backend not in targets.BROWSERS:
+                parser.error("--url requires a browser backend.")
+        if current:
+            backend = current["backend"]
+            if backend in ("macos", "droid", "aside", "cdp"):
                 with server.instance(home):
+                    if read_config(home) != current:
+                        parser.error("Settings changed before updating the account.")
+                    if server.Ledger(home / "jobs.sqlite3").device_busy():
+                        parser.error("Finish or cancel pending device work before changing pool.")
+                    group = "browser_accounts" if backend in targets.BROWSERS else "device_accounts"
+                    named = current.setdefault(group, {})
                     if args.command == "account-add":
-                        if backend in ("aside", "cdp"):
-                            named = dict(current.get("browser_accounts", {}))
-                            named[args.account] = {"url": args.url or current.get("url") or "https://www.pickle.com/"}
-                            current["browser_accounts"] = named
+                        if args.account in named:
+                            parser.error("Account already exists. Remove it before changing the target.")
+                        if backend in targets.BROWSERS:
+                            named[args.account] = {k: v for k, v in (("url", args.url), ("cdp_port", args.cdp_port))
+                                                   if v is not None}
                             if args.aside_profile:
-                                current["aside_profiles"] = {**current.get("aside_profiles", {}), args.account: args.aside_profile}
+                                current.setdefault("aside_profiles", {})[args.account] = args.aside_profile
                             if args.chrome_profile:
-                                current["chrome_profiles"] = {**current.get("chrome_profiles", {}), args.account: args.chrome_profile}
+                                current.setdefault("chrome_profiles", {})[args.account] = args.chrome_profile
                         else:
-                            named = dict(current.get("device_accounts", {}))
-                            named[args.account] = {
-                                k: v for k, v in (
-                                    ("app_path", args.app_path),
-                                    ("adb_serial", args.adb_serial),
-                                    ("droidpod_url", args.droidpod_url),
-                                    ("droidpod_key_file", args.droidpod_key_file),
-                                ) if v is not None
-                            }
-                            current["device_accounts"] = named
+                            named[args.account] = {k: getattr(args, k) for k in targets.NATIVE_FIELDS
+                                                   if getattr(args, k) is not None}
                     else:
-                        if server.Ledger(home / "jobs.sqlite3").device_busy():
-                            parser.error("Finish or cancel pending device work before changing pool.")
-                        for grp in ("device_accounts", "browser_accounts", "aside_profiles", "chrome_profiles"):
-                            if grp in current and isinstance(current[grp], dict):
-                                current[grp].pop(args.account, None)
-                                if not current[grp]:
-                                    current.pop(grp, None)
+                        if args.account not in named:
+                            parser.error("Unknown account for this backend.")
+                        del named[args.account]
+                        if backend in targets.BROWSERS:
+                            for profiles in ("aside_profiles", "chrome_profiles"):
+                                current.get(profiles, {}).pop(args.account, None)
                     write_config(home, current)
                 print(f"Updated {backend} pool account: {args.account}")
                 return
@@ -707,7 +686,14 @@ def run(argv=None):
     guided = args.command == "start"
     if guided and not interactive:
         parser.error("start는 대화형 터미널에서 실행하세요. 자동 실행에는 setup과 serve를 사용하세요.")
-    default_backend = current.get("backend") or ("macos" if sys.platform == "darwin" else "connector")
+    selected = [kind for kind, enabled in (
+        ("aside", args.aside_profile), ("cdp", args.chrome_profile or args.cdp_port),
+        ("droid", args.adb_serial or args.droidpod_url or args.droidpod_key_file),
+        ("macos", args.app_path)) if enabled]
+    if len(selected) > 1 or (args.backend and selected and args.backend != selected[0]):
+        parser.error("연결 방식과 일치하는 기기 또는 브라우저 옵션만 지정하세요.")
+    default_backend = selected[0] if selected else current.get("backend") or (
+        "macos" if discover_macos_app() else "connector")
     config = {
         **current,
         "schema": 1,
@@ -720,18 +706,22 @@ def run(argv=None):
     }
     if args.account_cap is not None:
         config["account_cap"] = args.account_cap
-    for key in ("app_path", "adb_serial", "droidpod_url", "droidpod_key_file", "url", "cdp_port", "workspace"):
-        value = getattr(args, key)
-        if value is not None:
-            config[key] = value
-    if args.aside_profile is not None:
-        config["aside_profiles"] = {**config.get("aside_profiles", {}), DEFAULT_ACCOUNT: args.aside_profile}
-    if args.chrome_profile is not None:
-        config["chrome_profiles"] = {**config.get("chrome_profiles", {}), DEFAULT_ACCOUNT: args.chrome_profile}
+    targets.select_default(config, args)
+    if args.workspace is not None:
+        if not Path(args.workspace).is_absolute() or not Path(args.workspace).is_dir():
+            parser.error("Choose an existing absolute workspace directory.")
+        if current.get("workspace") != args.workspace:
+            config.pop("allow_write", None)
+            config.pop("allow_exec", None)
+        config["workspace"] = args.workspace
     if args.allow_write:
         config["allow_write"] = True
     if args.allow_exec:
         config["allow_exec"] = True
+    if (args.allow_write or args.allow_exec) and not config.get("workspace"):
+        parser.error("--allow-write and --allow-exec require --workspace.")
+    if args.allow_exec and not config.get("allow_write"):
+        parser.error("--allow-exec requires --allow-write.")
     validate_options(config)
     session_profiles(config)
     if args.command == "doctor":
@@ -742,6 +732,13 @@ def run(argv=None):
         return manage_accounts(home, config)
     if guided:
         start_menu(current, config, args)
+    if args.url and config["backend"] not in targets.BROWSERS:
+        parser.error("--url requires --backend aside or cdp.")
+    if config["backend"] == "droid" and not (config.get("adb_serial") or config.get("droidpod_url")):
+        devices = discover_adb_devices()
+        if len(devices) == 1 and (guided or args.command == "setup"):
+            config["adb_serial"] = devices[0][0]
+    targets.resolve(config)
     if args.command == "setup" or guided:
         initialize(home)
         with server.instance(home):
@@ -750,6 +747,8 @@ def run(argv=None):
             if guided:
                 select_ports(config)
             if current != config:
+                if current and server.Ledger(home / "jobs.sqlite3").device_busy():
+                    parser.error("Finish or cancel pending device work before changing setup.")
                 write_config(home, config)
         connection_info(home, config)
         nudge_star_once(not current)
@@ -760,11 +759,15 @@ def run(argv=None):
     values = ["serve", "--api-product", "--keyless-chat",
               "--port", str(config["port"]), "--worker-port", str(config["worker_port"]),
               "--chat-wait", str(config["chat_wait"])]
+    if args.require_idle:
+        values.append("--require-idle")
+    if args.public_host:
+        values += ["--public-host", args.public_host]
     if config.get("dispatch_cap") is not None:
         values += ["--pickle-cap", str(config["dispatch_cap"])]
     if config.get("account_cap") is not None:
         values += ["--account-cap", str(config["account_cap"])]
-    if config.get("workspace"):
+    if config.get("workspace") and not args.no_workspace:
         values += ["--workspace", config["workspace"]]
         if config.get("allow_write"):
             values.append("--allow-write")

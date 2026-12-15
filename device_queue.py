@@ -2,7 +2,7 @@
 import threading
 import time
 
-from ledger import DEFAULT_ACCOUNT, FINAL, MODELS
+from ledger import DEFAULT_ACCOUNT, MODELS, OUTPUT_BYTES, Problem, valid_text
 
 
 class DeviceRunner:
@@ -85,6 +85,12 @@ class DeviceRunner:
                     outcome, output = "uncertain", None
             if outcome not in ("completed", "failed", "uncertain", "quota_exhausted", "login_required"):
                 outcome, output = "uncertain", None
+            if outcome == "completed":
+                try:
+                    valid_text(output, OUTPUT_BYTES, "invalid_output")
+                except Problem:
+                    # Dispatch happened, but the provider did not return a storable answer.
+                    outcome = "uncertain"
             if outcome != "completed":
                 output = None
             result = self.db.finish(self.provider, uid, ticket, outcome, output, self.route, self.account)

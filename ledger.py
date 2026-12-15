@@ -471,6 +471,14 @@ class Ledger:
             if paused:
                 raise Problem(429 if paused in ("quota_exhausted", "local_dispatch_cap", "account_dispatch_cap")
                               else 409, paused, scope=scope)
+            runners = getattr(self, "device_runners", None)
+            if runners:
+                # The runner snapshots are in memory. Never probe a device inside a transaction.
+                states = [runner.status() for name, runner in runners.items()
+                          if not accounts[name]["paused"] and account in (None, name)]
+                if states and not any(s["ready"] or s["code"] in ("device_provider_busy", "browser_provider_busy")
+                                      for s in states):
+                    raise Problem(503, states[0]["code"], scope="account" if account else "route")
             require(sum(usage["active"].values()) < ACTIVE_JOBS, "queue_full", 429)
             job_id = str(uuid.uuid4())
             db.execute("""INSERT INTO jobs(id,idem,fingerprint,model,role,transport,state,created_at,

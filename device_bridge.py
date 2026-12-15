@@ -3,8 +3,10 @@
 Prompts travel over stdin/JSON pipes, never process argv. The bridge never clicks
 payment, booking, subscription-cancel, or call-confirmation approvals automatically.
 """
-from contextlib import suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
+import base64
+import fcntl
 import hashlib
 import http.client
 import json
@@ -18,10 +20,12 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Final, Iterator, TypeAlias, TypedDict
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-from ledger import DEFAULT_ACCOUNT, valid_account
+from ledger import DEFAULT_ACCOUNT, OUTPUT_BYTES, valid_account
+import native_input
 
 
 APP_NAME = "Pickle"
@@ -30,12 +34,13 @@ ANDROID_PACKAGE = "com.pickle.client"
 DEFAULT_MACOS_APP = "/Applications/Pickle.app"
 MAX_WIRE = 1024 * 1024
 DEVICE_SERIAL = re.compile(r"[A-Za-z0-9._:-]{1,64}")
-ADB_SAFE_CHARS = re.compile(r"[^\x20-\x7e]")
+ADB_IME: Final = (b"com.android.adbkeyboard/.AdbIME", b"com.android.adbkeyboard/com.android.adbkeyboard.AdbIME")
 
 APPROVAL_MARKERS = (
-    "결제 확인", "결제 진행", "예약 확정", "예매 진행", "구독 해지 진행",
-    "전화 연결 확인", "통화 승인", "승인 요청", "승인하기", "결제하기",
-    "Confirm payment", "Approve action", "Confirm purchase", "Place order",
+    "결제 확인", "결제 진행", "예약 확정", "예매 진행", "구독 해지", "예약 취소", "주문 확정",
+    "전화 연결 확인", "통화 승인", "승인 요청", "승인하기", "결제하기", "통화 연결", "전화 걸기",
+    "Confirm payment", "Approve action", "Confirm purchase", "Place order", "Confirm cancellation",
+    "Confirm booking", "Confirm reservation", "Confirm order", "Confirm call", "Cancel subscription",
 )
 QUOTA_MARKERS = (
     "오늘 무료 한도", "한도 초과", "사용량 한도", "한도를 모두 사용",
@@ -45,7 +50,43 @@ LOGIN_MARKERS = (
     "로그인이 필요", "전화번호 인증", "계정 로그인", "카카오로 시작하기",
     "Apple로 로그인", "Google로 계속하기", "Sign in to Pickle", "Sign in",
 )
-THINKING_MARKERS = ("생각 중", "답변 작성 중", "입력 중", "처리 중", "Thinking", "Generating", "Working...")
+THINKING_MARKERS = ("생각 중", "답변 작성 중", "입력 중", "처리 중", "Thinking", "Generating", "Working...",
+                    "Stop generating", "Stop response", "생성 중지", "답변 중지", "작성 중지")
+BUSY_CONTROLS: Final = ("stop", "중지", "중단", "생성중단", "응답중단", "응답중지")
+APPROVAL_CONTROLS: Final = (
+    "결제", "주문", "구매", "승인", "확정", "예약하기", "송금", "전화걸기", "통화하기",
+    "pay", "paynow", "purchase", "buy", "approve", "confirm", "call", "booknow", "transfer",
+)
+
+
+_JsonValue: TypeAlias = str | int | float | bool | None | list["_JsonValue"] | dict[str, "_JsonValue"]
+_ToolResult: TypeAlias = dict[str, _JsonValue]
+
+
+class _ObservationFields(native_input.Transcript, total=False):
+    via: str
+    window_title: str
+    pid: int
+    in_foreground: bool
+    composer_bounds: str | None
+    send_bounds: str | None
+    composer_id: str | None
+    composer_focused: bool
+
+
+class _Status(TypedDict):
+    ready: bool
+    code: str
+    provider: str
+    transport: str
+
+
+class _DeviceStatus(_Status, total=False):
+    approval_prompt: str | None
+
+
+class _Observation(_Status, _ObservationFields):
+    approval_prompt: str | None
 
 
 class DeviceError(Exception):
@@ -100,14 +141,16 @@ def adb_path():
     return str(Path(found).absolute()) if found else None
 
 
-def validate_droidpod_url(url):
+def validate_droidpod_url(url: str) -> bool:
+    if not isinstance(url, str) or not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        return False
     try:
         parsed = urllib.parse.urlsplit(url)
-    except (ValueError, TypeError):
+        return (parsed.scheme in ("http", "https") and bool(parsed.hostname) and parsed.port != 0
+                and parsed.username is None and not parsed.fragment and "\\" not in url
+                and (parsed.scheme == "https" or parsed.hostname in ("127.0.0.1", "localhost")))
+    except ValueError:
         return False
-    return (parsed.scheme in ("http", "https") and bool(parsed.hostname)
-            and not parsed.username and not parsed.password
-            and (parsed.scheme == "https" or parsed.hostname in ("127.0.0.1", "localhost")))
 
 
 def macos_app_exists(app_path):
@@ -116,118 +159,36 @@ def macos_app_exists(app_path):
 
 
 def classify_texts(texts, *, has_composer=True, app_open=True, logged_in=True, busy=False):
-    joined = "\n".join(t for t in texts if isinstance(t, str))
+    content = native_input.folded("\n".join(t for t in texts if isinstance(t, str)))
     for marker in APPROVAL_MARKERS:
-        if marker.casefold() in joined.casefold():
+        if native_input.folded(marker) in content:
             return "action_approval_required", False, marker
-    for marker in LOGIN_MARKERS:
-        if marker.casefold() in joined.casefold():
-            return "login_required", False, None
-    if not logged_in:
+    if not logged_in or any(native_input.folded(m) in content for m in LOGIN_MARKERS):
         return "login_required", False, None
-    for marker in QUOTA_MARKERS:
-        if marker.casefold() in joined.casefold():
-            return "quota_exhausted", False, None
+    if any(native_input.folded(m) in content for m in QUOTA_MARKERS):
+        return "quota_exhausted", False, None
     if not app_open:
         return "device_app_not_running", False, None
-    if busy or any(m.casefold() in joined.casefold() for m in THINKING_MARKERS):
+    if busy or any(native_input.folded(m) in content for m in THINKING_MARKERS):
         return "device_provider_busy", False, None
     if not has_composer:
         return "device_composer_unavailable", False, None
     return "ready", True, None
 
 
-_JXA_INSPECT = r"""
-ObjC.import("Foundation");
-const SystemEvents = Application("System Events");
-const bundleId = %BUNDLE_ID%;
-const appName = %APP_NAME%;
-function run() {
-  const procs = SystemEvents.processes.whose({bundleIdentifier: bundleId})();
-  const proc = procs.length ? procs[0] : (SystemEvents.processes.byName(appName).exists() ? SystemEvents.processes.byName(appName) : null);
-  if (!proc) {
-    return JSON.stringify({app_open: false, has_composer: false, texts: [], buttons: []});
-  }
-  const winCount = proc.windows.length;
-  if (winCount === 0) {
-    return JSON.stringify({app_open: true, has_window: false, has_composer: false, texts: [], buttons: []});
-  }
-  const win = proc.windows[0];
-  const texts = [];
-  const buttons = [];
-  let hasComposer = false;
-  try {
-    for (const el of win.entireContents()) {
-      const role = el.role();
-      if (role === "AXStaticText" || role === "AXTextView") {
-        const val = el.value() || el.description() || el.title();
-        if (val && typeof val === "string") texts.push(val.slice(0, 4000));
-      } else if (role === "AXButton") {
-        const name = el.name() || el.title() || el.description();
-        if (name && typeof name === "string") buttons.push(name);
-      } else if ((role === "AXTextArea" || role === "AXTextField") && el.enabled()) {
-        hasComposer = true;
-      }
-    }
-  } catch (e) {}
-  return JSON.stringify({
-    app_open: true,
-    has_window: true,
-    has_composer: hasComposer,
-    texts: texts.slice(-80),
-    buttons: buttons.slice(0, 40),
-    window_title: String(win.name() || "")
-  });
-}
-"""
+@dataclass(frozen=True, slots=True)
+class _Turn:
+    """A cancelled or expired turn cannot start another device interaction."""
 
-_JXA_SEND = r"""
-ObjC.import("Foundation");
-const SystemEvents = Application("System Events");
-const bundleId = %BUNDLE_ID%;
-const appName = %APP_NAME%;
-const raw = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-const promptText = $.NSString.alloc.initWithDataEncoding(raw, $.NSUTF8StringEncoding).js;
-function run() {
-  const procs = SystemEvents.processes.whose({bundleIdentifier: bundleId})();
-  const proc = procs.length ? procs[0] : SystemEvents.processes.byName(appName);
-  if (!proc || proc.windows.length === 0) {
-    return JSON.stringify({ok: false, code: "device_app_not_running"});
-  }
-  const win = proc.windows[0];
-  let composer = null;
-  for (const el of win.entireContents()) {
-    const role = el.role();
-    if ((role === "AXTextArea" || role === "AXTextField") && el.enabled()) {
-      composer = el;
-    }
-  }
-  if (!composer) {
-    return JSON.stringify({ok: false, code: "device_composer_unavailable"});
-  }
-  composer.focused = true;
-  composer.value = promptText;
-  delay(0.15);
-  let sent = false;
-  for (const el of win.entireContents()) {
-    if (el.role() === "AXButton" && el.enabled()) {
-      const label = String(el.name() || el.title() || el.description() || "").toLowerCase();
-      if (label.includes("send") || label.includes("보내") || label.includes("전송")) {
-        el.click();
-        sent = true;
-        break;
-      }
-    }
-  }
-  if (!sent) {
-    SystemEvents.keyCode(36);
-  }
-  return JSON.stringify({ok: true});
-}
-"""
+    deadline: float
+    cancel: threading.Event | None
+
+    def check(self) -> None:
+        if (self.cancel and self.cancel.is_set()) or time.monotonic() >= self.deadline:
+            raise DeviceError("device_timeout")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DeviceTarget:
     transport: str  # "macos" or "droid"
     account: str = DEFAULT_ACCOUNT
@@ -247,7 +208,13 @@ class DeviceBridge:
             raise DeviceError("unknown_device_transport")
         if not valid_account(target.account):
             raise DeviceError("invalid_account")
+        if target.transport == "droid" and target.android_package != ANDROID_PACKAGE:
+            raise DeviceError("invalid_device_binding")
+        if target.transport == "macos" and target.bundle_id != MACOS_BUNDLE_ID:
+            raise DeviceError("invalid_device_binding")
         self.target = target
+        self._adb_serial = target.adb_serial
+        self._selection = threading.Lock()
         self.home = Path(home).resolve()
         self.state_dir = self.home / "device" / target.account
         private_directory(self.home)
@@ -268,13 +235,22 @@ class DeviceBridge:
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
 
-    def _run_jxa(self, script: str, stdin_bytes: bytes = b"", timeout: int = 15) -> dict:
+    def _run_jxa(self, action: str, stdin_bytes: bytes = b"", before: _Observation | None = None) -> _ToolResult:
         osa = osascript_path()
         if not osa:
             raise DeviceError("macos_automation_unsupported")
-        rendered = (script
-                    .replace("%BUNDLE_ID%", json.dumps(self.target.bundle_id))
-                    .replace("%APP_NAME%", json.dumps(APP_NAME)))
+        blocked = APPROVAL_MARKERS + LOGIN_MARKERS + QUOTA_MARKERS + THINKING_MARKERS
+        config = {
+            "action": action, "bundle": self.target.bundle_id,
+            "mirroring": False, "identity": [],
+            "busy": BUSY_CONTROLS, "approvals": APPROVAL_CONTROLS, "appId": MACOS_BUNDLE_ID,
+            "pid": (before or {}).get("pid"), "title": (before or {}).get("window_title"),
+            "blocked": blocked, "spend": None,
+            "send": native_input.SEND, "chat": native_input.CHAT, "foreign": native_input.FOREIGN,
+            "assistant": native_input.ASSISTANT, "message": native_input.MESSAGE,
+        }
+        rendered = native_input.JXA.replace("%CONFIG%", json.dumps(config))
+        timeout = 20 if action == "send" else 15
         with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True,
                                          dir=self.state_dir) as tmp:
             tmp.write(rendered)
@@ -295,14 +271,68 @@ class DeviceBridge:
                 raise DeviceError("macos_automation_denied")
             raise DeviceError("device_unavailable")
         try:
+            if len(proc.stdout) > MAX_WIRE:
+                raise DeviceError("device_protocol_error")
             data = json.loads(proc.stdout.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError
             return data
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             raise DeviceError("device_protocol_error") from None
 
-    def _droidpod_call(self, tool_name: str, arguments: dict | None = None, timeout: int = 15) -> dict:
+    def _check_remote(self, data: dict) -> None:
+        """Never turn tool errors, negative acknowledgements or an approval into UI data."""
+        error = data.get("error")
+        code = error.get("code") if isinstance(error, dict) else error
+        if code is None or code is False:
+            code = data.get("code")
+        if code in ("action_approval_required", "quota_exhausted", "login_required",
+                    "device_provider_busy", "device_composer_unavailable", "device_app_not_running"):
+            raise DeviceError(code)
+        if (data.get("approval_prompt") or data.get("requires_approval") or data.get("payment_required")):
+            raise DeviceError("action_approval_required")
+        if ((error is not None and error is not False) or data.get("isError", False) is not False
+                or any(data.get(k, True) is not True for k in ("ok", "success", "sent"))
+                or code not in (None, "ready", "ok")):
+            raise DeviceError("droidpod_unavailable")
+
+    def _tool_result(self, reply: dict, tool_name: str) -> _ToolResult:
+        if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
+                or type(reply.get("id")) is not int or reply["id"] != 1):
+            raise DeviceError("device_protocol_error")
+        self._check_remote(reply)
+        result = reply.get("result")
+        if not isinstance(result, dict):
+            raise DeviceError("device_protocol_error")
+        envelope = result
+        if "structuredContent" in result:
+            result = result["structuredContent"]
+        elif "content" in result:
+            content = result["content"]
+            if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                    or content[0].get("type") != "text" or not isinstance(content[0].get("text"), str)):
+                raise DeviceError("device_protocol_error")
+            result = json.loads(content[0]["text"])
+        if not isinstance(result, dict) or any(result[k] != self.target.android_package
+                                              for k in ("package", "foreground_package") if k in result):
+            raise DeviceError("device_protocol_error")
+        self._check_remote(result)
+        if result is not envelope:
+            self._check_remote(envelope)
+        if tool_name == "screen_read" and "messages" in result:
+            rows = result["messages"]
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise DeviceError("device_protocol_error")
+            replies = [row for row in rows if row.get("role") == "assistant"]
+            result["assistant_texts"] = [row.get("text", row.get("content")) for row in replies]
+            if replies and (replies[-1].get("status") in ("streaming", "partial", "in_progress")
+                            or replies[-1].get("complete") is False):
+                result["busy"] = True
+        if tool_name != "screen_read" and not any(result.get(k) is True for k in ("ok", "sent", "success")):
+            raise DeviceError("device_protocol_error")
+        return result
+
+    def _droidpod_call(self, tool_name: str, arguments: dict | None = None, timeout: int = 15) -> _ToolResult:
         url = self.target.droidpod_url
         if not url or not validate_droidpod_url(url) or not self.target.droidpod_key_file:
             raise DeviceError("droidpod_not_configured")
@@ -329,166 +359,123 @@ class DeviceBridge:
                 raise DeviceError("droidpod_unauthorized")
             if res.status != 200 or len(raw) > MAX_WIRE:
                 raise DeviceError("droidpod_unavailable")
-            reply = json.loads(raw.decode("utf-8"))
-            if isinstance(reply, dict) and "result" in reply:
-                content = reply["result"].get("content", [])
-                if content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
-                    with suppress(ValueError):
-                        return json.loads(content[0]["text"])
-                    return {"texts": [content[0]["text"]]}
-                return reply["result"]
-            return reply if isinstance(reply, dict) else {}
-        except DeviceError:
-            raise
-        except (OSError, http.client.HTTPException, ValueError, UnicodeError):
+            return self._tool_result(json.loads(raw.decode("utf-8")), tool_name)
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
             raise DeviceError("droidpod_unavailable") from None
         finally:
             conn.close()
 
-    def _adb_cmd(self, *args, timeout: int = 12) -> bytes:
+    def _adb_cmd(self, *args: str, timeout: int = 12, stdin_bytes: bytes | None = None) -> bytes:
         adb = adb_path()
         if not adb:
             raise DeviceError("adb_missing")
-        cmd = [adb]
-        if self.target.adb_serial:
-            if not DEVICE_SERIAL.fullmatch(self.target.adb_serial):
-                raise DeviceError("invalid_device_serial")
-            cmd += ["-s", self.target.adb_serial]
-        cmd.extend(args)
         try:
-            res = subprocess.run(cmd, shell=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+            with self._selection:
+                if self._adb_serial is None:
+                    # Pin the default device once. A reconnect must not redirect a pending tap.
+                    found = subprocess.run([adb, "get-serialno"], stdin=subprocess.DEVNULL,
+                                           capture_output=True, timeout=timeout)
+                    serial = found.stdout.strip().decode("ascii", "replace")
+                    if found.returncode or serial == "unknown" or not DEVICE_SERIAL.fullmatch(serial):
+                        raise DeviceError("adb_unavailable")
+                    self._adb_serial = serial
+                if not isinstance(self._adb_serial, str) or not DEVICE_SERIAL.fullmatch(self._adb_serial):
+                    raise DeviceError("invalid_device_serial")
+                cmd = [adb, "-s", self._adb_serial, *args]
+            res = subprocess.run(cmd, shell=False, input=stdin_bytes, capture_output=True, timeout=timeout,
+                                 stdin=subprocess.DEVNULL if stdin_bytes is None else None)
         except (OSError, subprocess.TimeoutExpired):
             raise DeviceError("adb_unavailable") from None
         if res.returncode != 0:
             raise DeviceError("adb_unavailable")
         return res.stdout
 
-    @staticmethod
-    def _parse_ui_xml(raw_xml: bytes) -> dict:
+    def _require_ime(self) -> None:
+        method = self._adb_cmd("shell", "settings", "--user", "current", "get", "secure", "default_input_method")
+        if method.strip() not in ADB_IME:
+            raise DeviceError("adb_unicode_input_required")
+
+    def _android(self) -> native_input.AndroidScreen:
+        """A failed dump must never expose the previous snapshot or its tap coordinates."""
+        if self._adb_cmd("get-state").strip() != b"device":
+            raise DeviceError("adb_unavailable")
+        path = "/data/local/tmp/bridge-" + os.urandom(16).hex() + ".xml"
         try:
-            root = ET.fromstring(raw_xml)
-        except ET.ParseError:
+            self._adb_cmd("shell", "umask 077; uiautomator dump " + path)
+            raw = self._adb_cmd("exec-out", "cat", path)
+        finally:
+            self._adb_cmd("shell", "rm", "-f", path)
+        try:
+            if len(raw) > MAX_WIRE:
+                raise DeviceError("device_protocol_error")
+            return native_input.android_screen(ET.fromstring(raw), self.target.android_package)
+        except (ET.ParseError, ValueError, LookupError):
             raise DeviceError("device_protocol_error") from None
-        texts, buttons, has_composer = [], [], False
-        composer_bounds = None
-        send_bounds = None
-        packages = set()
-        for node in root.iter("node"):
-            pkg = node.attrib.get("package", "")
-            if pkg:
-                packages.add(pkg)
-            cls = node.attrib.get("class", "")
-            txt = (node.attrib.get("text") or "").strip()
-            desc = (node.attrib.get("content-desc") or "").strip()
-            bounds = node.attrib.get("bounds", "")
-            clickable = node.attrib.get("clickable") == "true"
-            enabled = node.attrib.get("enabled", "true") == "true"
-            if cls.endswith("EditText") and enabled:
-                has_composer = True
-                composer_bounds = bounds
-            elif txt:
-                texts.append(txt[:4000])
-            label = desc or txt
-            if (cls.endswith("Button") or clickable) and label and enabled:
-                buttons.append(label)
-                if any(k in label.lower() for k in ("send", "전송", "보내기")):
-                    send_bounds = bounds
-        return {
-            "packages": sorted(packages),
-            "texts": texts[-80:],
-            "buttons": buttons[:40],
-            "has_composer": has_composer,
-            "composer_bounds": composer_bounds,
-            "send_bounds": send_bounds,
+
+    def _screen(self, raw: dict | native_input.AndroidScreen, *, entered: str = "") -> _Observation:
+        """Classify the complete screen before limiting the public observation."""
+        flags = ("app_open", "has_composer", "ready", "logged_in", "busy", "streaming", "generating",
+                 "partial", "has_draft", "complete", "done", "is_final", "in_foreground", "has_window")
+        lists = ("texts", "buttons", "labels", "assistant_texts", "message_texts")
+        if (not all(name in raw for name in ("app_open", "has_composer", "texts"))
+                or any(not isinstance(raw[k], bool) for k in flags if k in raw)
+                or any(not isinstance(raw[k], list) or any(not isinstance(s, str) for s in raw[k])
+                       for k in lists if k in raw)):
+            raise DeviceError("device_protocol_error")
+        texts, buttons = raw["texts"], raw.get("buttons", [])
+        draft = raw.get("has_draft", False) or raw.get("composer_text", "") != entered
+        code, ready, approval = classify_texts(
+            [*texts, *buttons, *raw.get("labels", []), *raw.get("assistant_texts", [])],
+            has_composer=raw["has_composer"] and not draft and raw.get("ready", True),
+            app_open=raw["app_open"] and raw.get("in_foreground", True) and raw.get("has_window", True),
+            logged_in=raw.get("logged_in", True),
+            busy=(any(raw.get(k) for k in ("busy", "streaming", "generating", "partial"))
+                  or any(raw.get(k) is False for k in ("complete", "done", "is_final"))
+                  or any(native_input.folded(b) in BUSY_CONTROLS for b in buttons)),
+        )
+        for button in buttons:
+            label = native_input.folded(button)
+            if label in APPROVAL_CONTROLS:
+                code, ready, approval = "action_approval_required", False, label
+                break
+        seen: _Observation = {
+            "ready": ready, "code": code, "provider": "picklimation", "transport": self.target.transport,
+            "has_composer": raw["has_composer"], "approval_prompt": approval, "texts": texts[-20:],
+            "buttons": buttons[:20], "has_draft": draft,
         }
+        if "assistant_texts" in raw:
+            seen["assistant_texts"] = raw["assistant_texts"][-20:]
+        if "message_texts" in raw:
+            seen["message_texts"] = raw["message_texts"][-20:]
+        if self.target.transport == "macos":
+            seen["window_title"] = raw.get("window_title", "")
+            if "pid" in raw:
+                seen["pid"] = raw["pid"]
+        elif self.target.droidpod_url:
+            seen["via"] = "droidpod"
+            seen["has_roles"] = "messages" in raw
+        else:
+            seen.update(via="adb", in_foreground=raw["app_open"], composer_bounds=raw["composer_bounds"],
+                        send_bounds=raw["send_bounds"], composer_id=raw.get("composer_id"),
+                        composer_focused=raw.get("composer_focused", False))
+        return seen
 
-    @staticmethod
-    def _center(bounds: str) -> tuple[int, int] | None:
-        m = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds or "")
-        if not m:
-            return None
-        x1, y1, x2, y2 = map(int, m.groups())
-        return (x1 + x2) // 2, (y1 + y2) // 2
-
-    def observe(self) -> dict:
-        """Read current safe UI state and visible message texts without typing or clicking approvals."""
+    def observe(self) -> _Observation:
+        """Read visible UI state without typing, disclosing drafts or confirming actions."""
         if self.target.transport == "macos":
             if not macos_app_exists(self.target.app_path):
                 return {"ready": False, "code": "device_app_not_installed", "provider": "picklimation",
                         "transport": "macos", "texts": [], "buttons": [], "approval_prompt": None}
-            raw = self._run_jxa(_JXA_INSPECT)
-            texts = raw.get("texts", [])
-            code, ready, approval = classify_texts(
-                [*texts, *raw.get("buttons", [])],
-                has_composer=bool(raw.get("has_composer")),
-                app_open=bool(raw.get("app_open")),
-            )
-            return {
-                "ready": ready,
-                "code": code,
-                "provider": "picklimation",
-                "transport": "macos",
-                "window_title": raw.get("window_title", ""),
-                "has_composer": bool(raw.get("has_composer")),
-                "approval_prompt": approval,
-                "texts": texts[-20:],
-                "buttons": raw.get("buttons", [])[:20],
-            }
-
+            return self._screen(self._run_jxa("inspect"))
         if self.target.droidpod_url:
-            raw = self._droidpod_call("screen_read", {"package": self.target.android_package})
-            texts = raw.get("texts", [])
-            buttons = raw.get("buttons", [])
-            code, ready, approval = classify_texts(
-                [*texts, *buttons],
-                has_composer=raw.get("has_composer", True),
-                app_open=raw.get("app_open", True),
-                logged_in=raw.get("logged_in", True),
-                busy=bool(raw.get("busy", False)),
-            )
-            return {
-                "ready": ready,
-                "code": code,
-                "provider": "picklimation",
-                "transport": "droid",
-                "via": "droidpod",
-                "has_composer": bool(raw.get("has_composer", True)),
-                "approval_prompt": approval,
-                "texts": texts[-20:],
-                "buttons": buttons[:20],
-            }
+            return self._screen(self._droidpod_call("screen_read", {"package": self.target.android_package}))
+        return self._screen(self._android())
 
-        state = self._adb_cmd("get-state").decode("utf-8", "replace").strip()
-        if state != "device":
-            return {"ready": False, "code": "adb_unavailable", "provider": "picklimation",
-                    "transport": "droid", "via": "adb", "texts": [], "buttons": [], "approval_prompt": None}
-        self._adb_cmd("shell", "uiautomator", "dump", "/sdcard/picklimation_ui.xml")
-        xml_bytes = self._adb_cmd("exec-out", "cat", "/sdcard/picklimation_ui.xml")
-        parsed = self._parse_ui_xml(xml_bytes)
-        in_app = self.target.android_package in parsed["packages"]
-        code, ready, approval = classify_texts(
-            [*parsed["texts"], *parsed["buttons"]],
-            has_composer=parsed["has_composer"],
-            app_open=in_app,
-        )
-        return {
-            "ready": ready,
-            "code": code,
-            "provider": "picklimation",
-            "transport": "droid",
-            "via": "adb",
-            "in_foreground": in_app,
-            "has_composer": parsed["has_composer"],
-            "composer_bounds": parsed["composer_bounds"],
-            "send_bounds": parsed["send_bounds"],
-            "approval_prompt": approval,
-            "texts": parsed["texts"][-20:],
-            "buttons": parsed["buttons"][:20],
-        }
-
-    def status(self) -> dict:
+    def status(self) -> _DeviceStatus:
         try:
             seen = self.observe()
+            if seen["ready"] and seen.get("via") == "adb":
+                self._require_ime()
             return {
                 "ready": seen["ready"],
                 "code": seen["code"],
@@ -504,37 +491,56 @@ class DeviceBridge:
                 "transport": self.target.transport,
             }
 
-    def control(self, action: str) -> dict:
-        """Safe non-destructive navigation actions only. Never confirms purchases, reservations or calls."""
-        allowed = ("open_app", "refresh", "scroll_up", "scroll_down")
-        if action not in allowed:
+    @contextmanager
+    def _turn(self) -> Iterator[None]:
+        """Exclude navigation and other sends for this account through final readback."""
+        fd = os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise DeviceError("device_provider_busy") from None
+            yield
+        finally:
+            os.close(fd)
+
+    def control(self, action: str) -> _Observation:
+        """Navigate only the selected app and keep navigation out of active turns."""
+        if action == "refresh":
+            return self.observe()
+        if action not in ("open_app", "scroll_up", "scroll_down"):
             raise DeviceError("device_action_forbidden")
-        if self.target.transport == "macos":
-            if action == "open_app":
-                if sys.platform != "darwin":
-                    raise DeviceError("macos_automation_unsupported")
-                if not macos_app_exists(self.target.app_path):
-                    raise DeviceError("device_app_not_installed")
-                subprocess.run(["open", self.target.app_path], shell=False, check=False,
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-            elif action in ("scroll_up", "scroll_down"):
-                delta = 5 if action == "scroll_up" else -5
-                self._run_jxa(f'Application("System Events").keyCode({126 if delta > 0 else 125}); JSON.stringify({{ok: true}});')
+        with self._turn():
+            launch = action == "open_app"
+            if not launch:
+                before = self.observe()
+                if not before["ready"]:
+                    raise DeviceError(before["code"])
+            if self.target.transport == "macos":
+                if launch:
+                    if sys.platform != "darwin":
+                        raise DeviceError("macos_automation_unsupported")
+                    if not macos_app_exists(self.target.app_path):
+                        raise DeviceError("device_app_not_installed")
+                    try:
+                        subprocess.run(["open", "-b", self.target.bundle_id],
+                                       check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                    except (OSError, subprocess.SubprocessError):
+                        raise DeviceError("device_unavailable") from None
+                elif self._run_jxa(action, before=before).get("ok") is not True:
+                    raise DeviceError("device_action_forbidden")
+            elif self.target.droidpod_url:
+                args = {"package": self.target.android_package}
+                if not launch:
+                    args["direction"] = "up" if action == "scroll_up" else "down"
+                self._droidpod_call("launch_app" if launch else "scroll", args)
+            elif launch:
+                self._adb_cmd("shell", "am", "start", "--user", "current", "-a", "android.intent.action.MAIN",
+                              "-c", "android.intent.category.LAUNCHER", "-p", self.target.android_package)
+            else:
+                start, end = ("1400", "600") if action == "scroll_down" else ("600", "1400")
+                self._adb_cmd("shell", "input", "swipe", "500", start, "500", end, "250")
             return self.observe()
-        if self.target.droidpod_url:
-            if action == "open_app":
-                self._droidpod_call("launch_app", {"package": self.target.android_package})
-            elif action in ("scroll_up", "scroll_down"):
-                self._droidpod_call("scroll", {"direction": "up" if action == "scroll_up" else "down"})
-            return self.observe()
-        if action == "open_app":
-            self._adb_cmd("shell", "monkey", "-p", self.target.android_package, "-c",
-                          "android.intent.category.LAUNCHER", "1")
-        elif action == "scroll_down":
-            self._adb_cmd("shell", "input", "swipe", "500", "1400", "500", "600", "250")
-        elif action == "scroll_up":
-            self._adb_cmd("shell", "input", "swipe", "500", "600", "500", "1400", "250")
-        return self.observe()
 
     def _write_receipt(self, data: dict) -> None:
         encoded = (json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
@@ -551,94 +557,132 @@ class DeviceBridge:
                 os.unlink(name)
 
     def _read_receipt(self) -> dict | None:
-        if not self.receipt_path.exists():
-            return None
         try:
-            return json.loads(self.receipt_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = json.loads(self.receipt_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return None
+        except (OSError, ValueError, RecursionError):
+            raise DeviceError("device_protocol_error") from None
+        if not isinstance(data, dict) or not isinstance(data.get("job_id"), str):
+            raise DeviceError("device_protocol_error")
+        return data
 
-    def _dispatch_text(self, prompt: str, before: dict) -> None:
+    def _checked_android(self, before: _Observation, expected: str = "") -> _Observation:
+        raw = self._android()
+        seen = self._screen(raw, entered=expected)
+        if not seen["ready"]:
+            raise DeviceError(seen["code"])
+        if raw["composer_id"] != before.get("composer_id") or not raw["composer_focused"]:
+            raise DeviceError("device_composer_unavailable")
+        return seen
+
+    def _dispatch_text(self, prompt: str, before: _Observation, turn: _Turn) -> None:
+        turn.check()
         if self.target.transport == "macos":
-            res = self._run_jxa(_JXA_SEND, stdin_bytes=prompt.encode("utf-8"), timeout=20)
-            if not res.get("ok"):
+            res = self._run_jxa("send", prompt.encode("utf-8"), before)
+            if res.get("ok") is not True:
                 raise DeviceError(res.get("code") or "device_unavailable")
             return
         if self.target.droidpod_url:
-            res = self._droidpod_call("input_and_send", {"package": self.target.android_package, "text": prompt})
-            if res.get("error"):
-                raise DeviceError(str(res["error"]))
+            self._droidpod_call("input_and_send", {"package": self.target.android_package, "text": prompt})
             return
-        bounds = before.get("composer_bounds")
-        center = self._center(bounds or "")
-        if not center:
+        center = native_input.center(before.get("composer_bounds") or "")
+        if center is None:
             raise DeviceError("device_composer_unavailable")
-        self._adb_cmd("shell", "input", "tap", str(center[0]), str(center[1]))
-        cleaned = ADB_SAFE_CHARS.sub(" ", prompt.replace("\n", " ")).strip() or "hello"
-        # Pass text tokens cleanly via ADB arguments, never shell expansion.
-        self._adb_cmd("shell", "input", "text", cleaned.replace(" ", "%s")[:1000])
-        send_pt = self._center(before.get("send_bounds") or "")
-        if send_pt:
-            self._adb_cmd("shell", "input", "tap", str(send_pt[0]), str(send_pt[1]))
-        else:
-            self._adb_cmd("shell", "input", "keyevent", "66")
+        if not before.get("composer_focused"):
+            self._adb_cmd("shell", "input", "tap", str(center[0]), str(center[1]))
+        self._require_ime()
+        self._checked_android(before)
+        turn.check()
+        # No interpolation into the shell command and no keyboard, clipboard or Enter-key fallback.
+        self._adb_cmd("shell", "-T", 'am broadcast --user current -p com.android.adbkeyboard '
+                      '-a ADB_INPUT_B64 --es msg "$(cat)"', stdin_bytes=base64.b64encode(prompt.encode("utf-8")))
+        filled = self._checked_android(before, prompt)
+        send = native_input.center(filled.get("send_bounds") or "")
+        if send is None or send == native_input.center(filled.get("composer_bounds") or ""):
+            raise DeviceError("device_composer_unavailable")
+        turn.check()
+        self._adb_cmd("shell", "input", "tap", str(send[0]), str(send[1]))
 
-    def ask(self, job_id: str, prompt: str, wait: int = 120,
-            cancel_event: threading.Event | None = None) -> tuple[str, str | None]:
-        """Submit once using a private receipt so crashes never double-send into Pickle."""
-        existing = self._read_receipt()
-        if existing and existing.get("job_id") == job_id:
-            if existing.get("outcome") == "completed" and existing.get("output"):
-                return "completed", existing["output"]
-            return "uncertain", None
-
-        before = self.observe()
-        if not before["ready"]:
-            code = before["code"]
-            if code in ("quota_exhausted", "login_required"):
-                return code, None
-            return "failed", None
-
-        baseline = list(before.get("texts", []))
-        self._write_receipt({"job_id": job_id, "state": "dispatched", "started_at": int(time.time())})
-        try:
-            self._dispatch_text(prompt, before)
-        except DeviceError as exc:
-            if exc.code in ("device_composer_unavailable", "device_app_not_running"):
-                return "failed", None
-            return "uncertain", None
-
-        deadline = time.monotonic() + max(1, wait)
-        last_candidate = None
+    def _reply(self, prompt: str, before: _Observation, turn: _Turn) -> str:
+        last = None
         stable = 0
-        while time.monotonic() < deadline:
-            if cancel_event is not None and cancel_event.is_set():
-                return "uncertain", None
-            time.sleep(0.6)
+        while True:
+            turn.check()
+            time.sleep(min(0.6, max(0, turn.deadline - time.monotonic())))
+            turn.check()
             snap = self.observe()
-            if snap["code"] == "quota_exhausted":
-                return "quota_exhausted", None
-            if snap["code"] == "login_required":
-                return "login_required", None
-            current = [t for t in snap.get("texts", []) if t and t.strip()]
-            added = current[len(baseline):] if current[:len(baseline)] == baseline else [
-                t for t in current if t not in set(baseline) and t != prompt
-            ]
+            turn.check()
             if snap["code"] == "device_provider_busy":
                 stable = 0
                 continue
-            if added:
-                candidate = "\n".join(added)
-                if candidate == last_candidate:
-                    stable += 1
-                    if stable >= 2:
-                        self._write_receipt({"job_id": job_id, "state": "finished",
-                                             "outcome": "completed", "output": candidate})
-                        return "completed", candidate
-                else:
-                    last_candidate = candidate
-                    stable = 0
-        return "uncertain", None
+            if not snap["ready"] or snap["code"] != "ready":
+                raise DeviceError(snap["code"])
+            if any(before.get(k) != snap.get(k) for k in ("pid", "composer_id")):
+                raise DeviceError("device_unavailable")
+            candidate = native_input.reply(before, snap, prompt)
+            if not candidate:
+                stable = 0
+                continue
+            if "\0" in candidate or len(candidate.encode()) > OUTPUT_BYTES:
+                raise DeviceError("device_protocol_error")
+            frame = (candidate, snap)
+            stable = stable + 1 if frame == last else 1
+            if stable == 3:
+                return candidate
+            last = frame
+
+    def ask(self, job_id: str, prompt: str, wait: int = 120,
+            cancel_event: threading.Event | None = None) -> tuple[str, str | None]:
+        """Reserve the job before dispatch. Never repeat an unconfirmed effect."""
+        turn = _Turn(time.monotonic() + max(1, wait), cancel_event)
+        phase = "receipt"
+        try:
+            with self._turn():
+                existing = self._read_receipt()
+                digest = hashlib.sha256((self.binding_id() + "\0" + prompt).encode()).hexdigest()
+                if existing and existing["job_id"] == job_id:
+                    output = existing.get("output")
+                    if (existing.get("outcome") == "completed" and existing.get("input_digest") == digest
+                            and isinstance(output, str) and output.strip()):
+                        return "completed", output
+                    return "uncertain", None
+                phase = "preflight"
+                if not prompt.strip() or "\0" in prompt:
+                    return "failed", None
+                turn.check()
+                if self.target.transport == "droid" and not self.target.droidpod_url:
+                    self._require_ime()
+                before = self.observe()
+                if not before["ready"] or before["code"] != "ready":
+                    raise DeviceError(before["code"])
+                turn.check()
+                # Retain only a claim for older jobs when the latest receipt is replaced.
+                claim = self.state_dir / (".sent-" + hashlib.sha256(job_id.encode()).hexdigest())
+                try:
+                    claim.touch(mode=0o600, exist_ok=False)
+                except FileExistsError:
+                    return "uncertain", None
+                identity = {"job_id": job_id, "input_digest": digest, "started_at": int(time.time())}
+                self._write_receipt({**identity, "state": "dispatched"})
+                phase = "dispatch"
+                self._dispatch_text(prompt, before, turn)
+                phase = "reply"
+                candidate = self._reply(prompt, before, turn)
+                turn.check()
+                self._write_receipt({**identity, "state": "finished", "outcome": "completed", "output": candidate})
+                return "completed", candidate
+        except DeviceError as exc:
+            if exc.code == "quota_exhausted":
+                return "quota_exhausted", None
+            if exc.code == "login_required":
+                return "login_required", None
+            if phase == "preflight" or (phase == "dispatch" and exc.code in (
+                    "device_composer_unavailable", "device_app_not_running", "adb_unicode_input_required")):
+                return "failed", None
+            return "uncertain", None
+        except (OSError, UnicodeError):
+            return "uncertain", None
 
     def close(self) -> None:
         return None

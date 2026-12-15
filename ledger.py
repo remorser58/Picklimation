@@ -300,7 +300,8 @@ class Ledger:
         return row
 
     def _usage(self, db, model, now, accounts):
-        hold = db.execute("SELECT reason FROM hold WHERE model=?", (model,)).fetchone()[0]
+        route_hold = db.execute("SELECT reason FROM hold WHERE model=?", (model,)).fetchone()[0]
+        hold = route_hold
         count, oldest = db.execute("""SELECT COUNT(*), MIN(accepted_at) FROM jobs
                                       WHERE model=? AND accepted_at>?""", (model, now - WINDOW)).fetchone()
         stopped = [item["paused"] for item in accounts.values()]
@@ -313,7 +314,7 @@ class Ledger:
                                  AND state IN ('queued','running','offered') GROUP BY state""", (model,)))
         waiting = db.execute("SELECT COUNT(*) FROM jobs WHERE model=? AND state='queued' AND transport<>?",
                              (model, self.routes[model])).fetchone()[0]
-        return dict(transport=self.routes[model], paused=hold, remote_remaining=None,
+        return dict(transport=self.routes[model], paused=hold, route_paused=route_hold, remote_remaining=None,
                     accounts={"total": len(accounts), "paused": sum(1 for reason in stopped if reason)},
                     local_dispatches_5h=count, local_cap_5h=cap, active=counts,
                     different_transport_queued=waiting,
@@ -394,22 +395,24 @@ class Ledger:
 
     def accounts_view(self):
         usage, accounts = self.dispatch_status(MODELS[0])
-        return {"object": "list", "paused": usage["paused"], "data": list(accounts.values())}
+        return {"object": "list", "paused": usage["paused"], "route_paused": usage["route_paused"],
+                "data": list(accounts.values())}
 
     def account_control(self, account, pause):
         model = MODELS[0]
         require(account in self.worker_accounts(model), "unknown_account", 404)
         with self.tx() as db:
             now = int(self.clock())
-            self._expire(db, now)
-            if pause:
-                self._enable_account_controls(db)
-                self._hold_account(db, account, "manual")
-            else:
+            # Resume only the prior hold. Expiry can discover a new uncertain delivery.
+            if not pause:
                 db.execute("DELETE FROM account_holds WHERE account=?", (account,))
                 if db.execute("PRAGMA user_version").fetchone()[0] == 2:
                     db.execute("UPDATE hold SET reason=NULL WHERE model=? AND reason IN "
                                "('login_required','quota_exhausted')", (model,))
+            self._expire(db, now)
+            if pause:
+                self._enable_account_controls(db)
+                self._hold_account(db, account, "manual")
             result = self._accounts(db, model, now)[account]
         if not pause:
             self.rouse()
@@ -435,11 +438,11 @@ class Ledger:
         require(model in MODELS, "unknown_model")
         with self.tx() as db:
             now = int(self.clock())
+            if not pause:
+                db.execute("UPDATE hold SET reason=NULL WHERE model=?", (model,))
             self._expire(db, now)
             if pause:
                 self._route_hold(db, model, "manual")
-            else:
-                db.execute("UPDATE hold SET reason=NULL WHERE model=?", (model,))
             result = self._usage(db, model, now, self._accounts(db, model, now))
         if not pause:
             self.rouse()
@@ -471,6 +474,14 @@ class Ledger:
             if paused:
                 raise Problem(429 if paused in ("quota_exhausted", "local_dispatch_cap", "account_dispatch_cap")
                               else 409, paused, scope=scope)
+            runners = getattr(self, "device_runners", None)
+            if runners:
+                # The runner snapshots are in memory. Never probe a device inside a transaction.
+                states = [runner.status() for name, runner in runners.items()
+                          if not accounts[name]["paused"] and account in (None, name)]
+                if states and not any(s["ready"] or s["code"] in ("device_provider_busy", "browser_provider_busy")
+                                      for s in states):
+                    raise Problem(503, states[0]["code"], scope="account" if account else "route")
             require(sum(usage["active"].values()) < ACTIVE_JOBS, "queue_full", 429)
             job_id = str(uuid.uuid4())
             db.execute("""INSERT INTO jobs(id,idem,fingerprint,model,role,transport,state,created_at,

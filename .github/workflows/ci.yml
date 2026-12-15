@@ -3,8 +3,14 @@ name: Offline CI
 "on":
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      draft_release:
+        description: Create a draft release for the selected version tag
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,7 +47,8 @@ jobs:
         if: matrix.python == '3.12'
         run: |
           python -m pip install --only-binary=:all: openai==3.68.0
-          python -B tests/test_sdk_integration.py -v
+          python -B -c 'from openai import OpenAI'
+          python -B -m unittest discover -s tests -p test_sdk_integration.py -v
 
   source-artifact:
     name: Reproducible source archive
@@ -59,7 +66,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build committed source and checksums
-        run: python -B tools/build_release.py --output dist
+        run: |
+          python -B config.py connector connector.example.com | cmp - connector.openapi.json
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$(python -B -c 'from ledger import VERSION; print(VERSION)')"
+          fi
+          python -B tools/build_release.py --output dist
+          python -B tools/build_release.py --output "$RUNNER_TEMP/rebuild"
+          diff -r dist "$RUNNER_TEMP/rebuild"
+          (cd dist && sha256sum -c SHA256SUMS)
+          unzip -q dist/*.zip -d "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP"/unpacked/*
+          python -B -m unittest discover -s tests -p test_api_product.py -v
       - name: Upload reviewable source artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -70,3 +88,26 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
+
+  draft-release:
+    if: github.event_name == 'workflow_dispatch' && inputs.draft_release && github.ref_type == 'tag'
+    needs: source-artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify and attach the tested source archive to a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([+-][A-Za-z0-9.-]+)?$ ]]
+          gh run download "$GITHUB_RUN_ID" -n "source-$GITHUB_SHA" -D dist
+          cd dist
+          sha256sum -c SHA256SUMS
+          test "$(jq -r .commit *.manifest.json)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes *.zip *.manifest.json SHA256SUMS

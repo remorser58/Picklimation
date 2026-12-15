@@ -264,11 +264,7 @@ def route(handler, data, *, failure, error_body):
     keyless = key is None and handler.server.keyless
     if keyless:
         key = db.auto_key({"model": request["model"], "prompt": "Responses identity " + digest([request, settings])})
-    if hasattr(db, "set_jelly_consent"):
-        consent_header = getattr(db, "CONSENT_HEADER", "X-Keyring-Consent")
-        job, _ = db.submit(key or "", request, handler.header(consent_header, None))
-    else:
-        job, _ = db.submit(key or "", request)
+    job, _ = db.submit(key or "", request)
     settings, automatic = _remember(db, job, settings, key if keyless else None)
     extra = headers(job)
     if settings["background"] and not stream:

@@ -1,18 +1,26 @@
-# Picklimation · Pickle2api (피클동화 · 피클쫀쿠)
+# Picklimation · Pickle2api (핔동화)
 
 [English](../../README.md) · **한국어** | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-**Picklimation(Pickle2api · 피클동화 · 피클쫀쿠)**는 [피클(`pickle.com`, `com.pickle.client`)](https://www.pickle.com/)을 **로컬 OpenAI 호환 HTTP/1.1 API(`/v1/chat/completions`, `/v1/responses`)** 와 **로컬·원격 MCP 게이트웨이**로 연결하는 순수 Python 3.10+ 표준 라이브러리 프로젝트입니다. 별도 Node/npm/외부 패키지 설치 없이 macOS와 Linux에서 바로 실행할 수 있습니다.
+**핔동화(Picklimation)**는 [피클(Pickle)](https://www.pickle.com/)을 로컬 OpenAI 호환 API와 MCP 서버로 연결합니다. [pickle2cli.py](../skills/pickle-cli/SKILL.md)로 터미널에서 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. macOS와 Linux에서 Python 3.10 이상으로 실행하며 외부 Python 패키지가 필요 없습니다.
 
-이 프로젝트는 [MIT 라이선스](LICENSE)로 배포됩니다. 관련 형제 저장소:
+이 프로젝트는 [MIT 라이선스](../../LICENSE)로 배포됩니다. 관련 형제 저장소:
 - [Bot Hub (`bothub`)](https://github.com/remorser58/bothub): 여러 2API 제공자와 봇을 하나의 로컬 작업 큐 및 공유 스레드로 통합하는 오케스트레이터
-- [Keyrimation · Keyring2api (키링동화)](https://github.com/remorser58/Keyrimation): 키링(`com.ilevit.pmf.pepper`) 로컬 API 및 MCP 브릿지
+- [Keyrimation · Keyring2api (킬동화)](https://github.com/remorser58/Keyrimation): 키링(`com.ilevit.pmf.pepper`) 로컬 API 및 MCP 브릿지
 - [Musemation · Muse2api (뮺동화)](https://github.com/remorser58/Musemation): Meta Muse 로컬 API 및 MCP 브릿지
 - [Duetomation · Duet2api (듓동화)](https://github.com/remorser58/Duetomation): Claude Duet 로컬 API 및 MCP 브릿지
 
 ---
 
-## 1. 지원하는 5가지 연결 백엔드
+## 1. 연결 방식과 준비 조건
+
+로컬 ADB를 쓰려면 `adb devices`에서 기기 번호를 확인하고 해당 기기에서 ADB Keyboard(`com.android.adbkeyboard/.AdbIME`)를 선택하세요. 입력 원문을 확인할 수 없으면 전송하지 않습니다. 키보드를 사용할 수 없으면 DroidPod를 선택하세요.
+
+기기 화면에서 채팅 입력창을 식별할 수 있어야 합니다. 문의·검색 양식이나 전송 버튼만 있는 화면에서는 원문을 입력하지 않습니다. `device_composer_unavailable`이 표시되면 해당 앱의 채팅 화면을 전면에 열고 `status`를 다시 확인하세요.
+
+웹 연결은 실험 기능입니다. 공개 홈페이지에는 채팅 입력창이 없습니다. 작성자와 생성 상태를 구분할 수 있는 실제 대화 주소가 있을 때만 `--url`로 지정하세요. CDP는 포트별로 연결하므로 계정마다 별도 포트가 필요합니다.
+
+서버를 실행한 뒤 다른 터미널에서 `python3 -B pickle2api.py status`를 실행하세요. `ready`가 거짓이면 `hint`를 확인하세요. 커넥터는 최근 60초 안에 작업자가 접속해야 준비 상태가 됩니다. `uncertain`이면 앱에서 직전 요청을 확인한 뒤 재개하세요.
 
 | 백엔드 (`--backend`) | 대상 환경 | 전달 방식 | 특징 |
 |---|---|---|---|
@@ -26,7 +34,7 @@
 
 ## 2. 터미널에서 바로 시작하기 (대화형 마법사)
 
-저장소 폴더에서 아래 명령을 실행하면 현재 Mac/Linux에 설치된 `Pickle.app`, 실행 중인 Aside 프로필(`aside host profiles --json`), 열려 있는 Chrome CDP 포트(`9222`/`9223`), 연결된 ADB 안드로이드 기기를 자동으로 탐색해 선택 메뉴를 띄웁니다.
+처음 실행하면 설치된 앱과 연결된 Android 기기를 확인하고 커넥터를 포함한 선택지를 보여 줍니다. 웹 연결은 대화 주소를 지정했을 때만 메뉴에 나타납니다.
 
 ```sh
 python3 -B pickle2api.py
@@ -42,7 +50,7 @@ python3 -B pickle2api.py
 
 ### A. macOS `Pickle.app` 데스크톱 제어
 ```sh
-python3 -B pickle2api.py setup --backend macos --workspace /abs/path/to/project --allow-write
+python3 -B pickle2api.py setup --backend macos
 python3 -B pickle2api.py serve
 ```
 처음 제어 시 `시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용 / 자동화`에서 터미널 권한을 허용하세요.
@@ -50,16 +58,16 @@ python3 -B pickle2api.py serve
 ### B. 이미 로그인된 Aside Browser 프로필 연결 (`--backend aside`)
 ```sh
 aside host profiles --json
-python3 -B pickle2api.py setup --backend aside --aside-profile <ASIDE_UUID>
+python3 -B pickle2api.py setup --backend aside --aside-profile "$ASIDE_UUID" --url "$CHAT_URL"
 python3 -B pickle2api.py serve
 ```
 - 다른 탭의 주소·쿠키·저장된 비밀번호는 절대 읽지 않으며, 전용 탭 1개만 열어 종료 시 자동으로 닫습니다.
-- 로그인이 풀렸거나 직접 확인이 필요한 상태가 되면 `show()`로 해당 탭을 전면으로 안내합니다.
+- 전송 전에 잘못 열린 탭이나 미완성 초안을 확인하세요.
 
 ### C. Google Chrome CDP 웹 연결 (`--backend cdp`)
 ```sh
 # 예: Chrome 디버깅 포트 실행 후
-python3 -B pickle2api.py setup --backend cdp --cdp-port 9222 --chrome-profile "Profile 1"
+python3 -B pickle2api.py setup --backend cdp --cdp-port 9222 --url "$CHAT_URL"
 python3 -B pickle2api.py serve
 ```
 - `127.0.0.1` 루프백 CDP 주소만 허용하며 외부 웹소켓 호스트는 차단합니다.
@@ -67,7 +75,7 @@ python3 -B pickle2api.py serve
 ### D. Android (`adb` 또는 원격 DroidPod MCP)
 ```sh
 # 로컬 USB ADB
-python3 -B pickle2api.py setup --backend droid --adb-serial <DEVICE_SERIAL>
+python3 -B pickle2api.py setup --backend droid --adb-serial "$DEVICE_SERIAL"
 python3 -B pickle2api.py serve
 
 # 원격 DroidPod MCP (HTTPS + 0600 키 파일)
@@ -79,7 +87,7 @@ python3 -B pickle2api.py serve
 
 ### E. 원격 커넥터 / 워커 풀 모드 (`--backend connector`)
 ```sh
-python3 -B pickle2api.py setup --backend connector --workspace /abs/path/to/project --allow-write --allow-exec
+python3 -B pickle2api.py setup --backend connector
 python3 -B pickle2api.py serve
 ```
 
@@ -99,8 +107,11 @@ python3 -B pickle2api.py serve
 | 작업 폴더 조작 | `POST /v1/workspace/{action}` |
 
 ### 다중 계정 풀 & 헤더 지정
+
+서버를 중지한 뒤 현재 연결 방식에 맞는 명령 하나를 선택하세요. 동일한 기기나 프로필을 계정 두 개에 등록할 수 없습니다.
 ```sh
-python3 -B pickle2api.py account-add --account work --aside-profile <SECOND_UUID>
+# Aside로 설정한 경우에만 실행
+python3 -B pickle2api.py account-add --account work --aside-profile "$SECOND_UUID"
 python3 -B pickle2api.py serve --account-cap 5 --dispatch-cap 10
 ```
 - `X-Worker-Account: work` 헤더 또는 `POST /v1/jobs`의 `"account": "work"` 필드로 특정 계정 지정 가능
@@ -134,7 +145,7 @@ python3 -B config.py omp
 3. **고성능 저지연 엔진**
    - **SQLite WAL + `busy_timeout=5000`**: 읽기·쓰기 경합을 최소화합니다.
    - **HTTP/1.1 Keep-Alive**: 소유자/워커 리스너 모두 연결 재사용과 안전 상태 리셋을 지원합니다.
-   - **즉시 기상(`Condition` + `reserve?wait=25`)**: 신규 작업 등록 또는 일시정지 해제 시 폴링 대기 없이 즉시 깨어납니다.
+- SQLite WAL과 HTTP/1.1 연결 재사용을 지원합니다.
 
 ---
 

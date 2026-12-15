@@ -106,14 +106,17 @@ def fragment_update(path, data, *, preserve=False, alternates=()):
         if canonical(old) == canonical(data):
             return False, raw
         if path.name == "omp.json":
-            env = old["mcpServers"][MODEL]["env"]
-            if (not isinstance(env[ENV + "_HOME"], str) or not os.path.isabs(env[ENV + "_HOME"])
-                    or not re.fullmatch("[0-9]{1,5}", env[ENV + "_PORT"])
-                    or not 1 <= int(env[ENV + "_PORT"]) <= 65535):
+            previous = old["mcpServers"][MODEL]
+            launch = data["mcpServers"][MODEL]
+            if (previous.get("args") != launch["args"] and
+                    raw != (json.dumps(old, ensure_ascii=False, indent=2) + "\n").encode()):
                 raise ValueError
-            env.update(data["mcpServers"][MODEL]["env"])
+            if not config.relocate_omp(previous, launch):
+                raise ValueError
             if canonical(old) != canonical(data):
                 raise ValueError
+            if raw == (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode():
+                return False, raw
         elif (canonical(old, "HOST") not in {canonical(form, "HOST") for form in forms}
               and hashlib.sha256(canonical(old, "HOST").encode()).hexdigest() not in EARLIER):
             raise ValueError
@@ -148,8 +151,6 @@ def prepare(home, host, profiled=False):
             raise SystemExit(str(exc)) from None
     server.private(home)
     lock = home / "server.lock"
-    if os.path.lexists(lock):
-        verify_file(lock)
     with server.instance(home):
         path = home / "jobs.sqlite3"
         staging = omp_profile.STAGING
@@ -170,6 +171,17 @@ def prepare(home, host, profiled=False):
         change_omp, old_omp = fragment_update(*omp)
         change_spec, old_spec = fragment_update(*spec, preserve=host is None, alternates=[other])
         if change_omp:
+            if old_omp is not None:
+                old = client.decode(old_omp)
+                if old["mcpServers"][MODEL]["args"] != omp[1]["mcpServers"][MODEL]["args"]:
+                    backup = home / ("omp.json." + hashlib.sha256(old_omp).hexdigest()[:16] + ".bak")
+                    if os.path.lexists(backup):
+                        verify_file(backup)
+                        if backup.read_bytes() != old_omp:
+                            raise SystemExit("기존 OMP 백업을 확인하세요. 설정은 변경하지 않았습니다.")
+                    else:
+                        publish(backup, old, None)
+                    print("이전 실행 경로 백업", backup)
             publish(*omp, old_omp)
         if change_spec:
             publish(*spec, old_spec)
@@ -219,6 +231,10 @@ def main():
         return
     os.umask(0o077)
     home = Path(os.getenv(ENV + "_HOME") or server.DEFAULT_HOME).expanduser().absolute()
+    if args.host:
+        import api_product
+        import targets
+        targets.check_worker_host(args.host, args.device_transport or api_product.read_config(home).get("backend"))
     first_setup = prepare(home, args.host, args.omp_profile)
     print("OMP 설정 조각", home / "omp.json")
     print("서비스 확인", ACCOUNT)

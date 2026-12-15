@@ -6,7 +6,7 @@
 
 ## 主な機能
 - **macOS アプリ制御 (`--backend macos`)**: Accessibility (JXA stdin パイプ) により `Pickle.app` を安全に操作します。
-- **Aside / Chrome CDP ブラウザ連携 (`--backend aside` / `--backend cdp`)**: ログイン済みの Aside プロファイルまたはローカル CDP セッション経由で `pickle.com` にアクセスします。
+- ブラウザー接続は実験機能です。公開サイトに入力欄はありません。チャット用の `--url` が必要です。ローカル ADB では対象端末で ADB Keyboard を選択してください。
 - **Android / DroidPod (`--backend droid`)**: ローカル `adb` またはリモート `DroidPod` MCP に対応します。
 - **決済・予約の自動承認禁止 (`action_approval_required`)**: 決済・予約・解約・通話の確認ダイアログは自動操作せず、必ず人による確認を求めます。
 

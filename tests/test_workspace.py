@@ -582,6 +582,9 @@ class CommandTests(TestCase):
 
     def test_no_git_folder_or_file_is_written_at_any_depth(self):
         (self.root / "nested" / ".git").mkdir(parents=True)
+        # Exercise the same seven writes even when different spellings are distinct directories.
+        (self.root / "nested" / ".GIT").mkdir(exist_ok=True)
+        (self.root / ".Git").mkdir(exist_ok=True)
         (self.root / "nested" / ".git" / "config").write_text("[core]\n")
         (self.root / "sub").mkdir()
         (self.root / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n")

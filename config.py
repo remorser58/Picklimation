@@ -21,6 +21,34 @@ def omp():
     }}}
 
 
+def relocate_omp(previous: dict, current: dict) -> bool:
+    """Compare generated launchers, allowing only the installation path to move."""
+    env = previous.get("env")
+    prefix = "PICKLIMATION"
+    if not isinstance(env, dict):
+        return False
+    home, port = env.get(prefix + "_HOME"), env.get(prefix + "_PORT")
+    if (not isinstance(home, str) or not os.path.isabs(home) or not isinstance(port, str)
+            or not re.fullmatch("[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
+        return False
+    args = previous.get("args")
+    if (not isinstance(args, list) or len(args) != 3 or not isinstance(args[1], str)
+            or not Path(args[1]).is_absolute() or Path(args[1]).name != "client.py"):
+        return False
+    command = previous.get("command")
+    if not isinstance(command, str) or not os.path.isabs(command):
+        return False
+    try:
+        if not os.path.samefile(command, current["command"]):
+            return False
+    except (OSError, ValueError):
+        return False
+    env.update(current["env"])
+    current["command"] = command
+    args[1] = current["args"][1]
+    return True
+
+
 def connector(host, workspace="none", skills=False):
     """skills: the server runs with --omp-profile, so receive carries the profile and skill_read exists."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]", host):

@@ -66,7 +66,10 @@ if sys.argv[1:4] == ["mcp", "--profile", {UUID1!r}]:
                 if "promptText =>" in code:
                     state["sends"] = state.get("sends", 0) + 1
                     if state.get("reply_on_send"):
-                        state["texts"] = [*state.get("texts", []), state["reply_on_send"]]
+                        sent = json.JSONDecoder().raw_decode(code.rsplit('}}, {{"text":', 1)[-1].lstrip())[0]
+                        state["texts"] = [*state.get("texts", []), sent, state["reply_on_send"]]
+                        state["turns"] = [["user", sent], ["assistant", state["reply_on_send"]]]
+                        state["finished"] = True
                     STATE.write_text(json.dumps(state), encoding="utf-8")
                     LOG.write_text(LOG.read_text() + "SEND\\n" if LOG.exists() else "SEND\\n")
                     payload = {{"ok": True, "value": {{"ok": True, "method": "button"}}}}
@@ -137,6 +140,7 @@ class BrowserBridgeTests(FakeAsideMixin, unittest.TestCase):
             "app_open": True, "has_composer": True, "busy": False,
             "url": "https://www.pickle.com/", "title": "Pickle",
             "texts": ["안녕하세요"], "buttons": ["Send"],
+            "turns": [],
             "reply_on_send": "피클 답변 완료",
         }), encoding="utf-8")
         aside_bin = self._make_fake_aside(self.bin_dir, self.state_file, self.log_file)
@@ -173,7 +177,7 @@ class BrowserBridgeTests(FakeAsideMixin, unittest.TestCase):
         ws_sock_probe.close()
 
         state = {"app_open": True, "has_composer": True, "busy": False,
-                 "texts": ["준비됨"], "buttons": ["Send"]}
+                 "texts": ["준비됨"], "buttons": ["Send"], "turns": []}
         ws_server = socket.socket()
         ws_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         ws_server.bind(("127.0.0.1", ws_port))
@@ -200,7 +204,10 @@ class BrowserBridgeTests(FakeAsideMixin, unittest.TestCase):
                         break
                     expr = req["params"]["expression"]
                     if "promptText =>" in expr:
-                        state["texts"] = [*state["texts"], "CDP 응답 완료"]
+                        sent = json.JSONDecoder().raw_decode(expr.rsplit(')({"text":', 1)[-1].lstrip())[0]
+                        state["texts"] = [*state["texts"], sent, "CDP 응답 완료"]
+                        state["turns"] = [["user", sent], ["assistant", "CDP 응답 완료"]]
+                        state["finished"] = True
                         val = {"ok": True, "method": "button"}
                     else:
                         val = state

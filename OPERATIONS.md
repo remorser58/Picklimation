@@ -26,6 +26,6 @@ To prepare a draft on GitHub, select the version tag in Offline CI and enable `d
 
 ## Restart, Recovery & Safety Gates
 
-- **Uncertain Hold**: If the server or browser/device bridge terminates while a turn is `running`, restarting automatically marks that turn `uncertain` and pauses the route or affected account (`recover_device`). Verify the UI state in Pickle directly before running `python3 -B client.py resume` or `client.py account-resume <name>`.
+- **Uncertain delivery**. Check the previous job and conversation in Pickle before resuming. Do not submit the same task with a new key. Run `python3 -B client.py accounts` with the server's home and owner port. If `route_paused` is set, use `python3 -B client.py resume`. Check the list again and use `python3 -B client.py account-resume NAME` only for a remaining account hold you have resolved. Resuming may release queued work. Bot Hub has its own holds, visible in `bothub.py doctor --only pickle`.
 - **Approval Gate (`action_approval_required`)**: Payment confirmations, reservation locks, subscription cancellations, and call approvals halt automation immediately and require direct human confirmation inside the Pickle UI.
 - **SQLite WAL & Instance Lock**: `server.lock` prevents two server instances from opening the same `--home` directory concurrently. Backups should only be taken while stopped (`jobs.sqlite3`, `owner.key`, `api-product.json`).

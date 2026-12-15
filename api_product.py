@@ -527,15 +527,26 @@ def manage_accounts(home, config):
             _, status = read_status(home)
             table = client.request("GET", "/v1/accounts")
             options = [(None, "새로고침")]
+            route_hold = table.get("route_paused")
+            if route_hold:
+                options.append(("route", f"전체 전송 경로  {route_hold}  · 보류 해제"))
             for row in table["data"]:
                 paused = row["paused"]
                 used = str(row["dispatches_5h"]) + "/" + str(row["cap_5h"] or "∞")
                 state = status.get("device_accounts", {}).get(row["account"], status)
                 code = paused or table["paused"] or state["code"]
                 action = "상한 확인" if paused == "account_dispatch_cap" else "재개" if paused else "일시정지"
+                if paused == route_hold == "uncertain":
+                    print(f"{row['account']}  {code}  5시간 {used}건  · 전체 경로 재개 후 계정 보류를 다시 확인하세요.")
+                    continue
                 options.append((row, f"{row['account']}  {code}  5시간 {used}건  · {action}"))
             selected = choose("연결 상태  " + (table["paused"] or status["code"]), options)
             if selected is None:
+                continue
+            if selected == "route":
+                if choose("앱에서 이전 작업의 처리 여부를 확인하세요. 재개하면 대기 중인 작업이 전송될 수 있습니다.",
+                          [(False, "돌아가기"), (True, "전체 경로 재개 · 계정별 보류 유지")]):
+                    client.route_control("resume")
                 continue
             name = selected["account"]
             if selected["paused"] == "account_dispatch_cap":

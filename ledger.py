@@ -300,7 +300,8 @@ class Ledger:
         return row
 
     def _usage(self, db, model, now, accounts):
-        hold = db.execute("SELECT reason FROM hold WHERE model=?", (model,)).fetchone()[0]
+        route_hold = db.execute("SELECT reason FROM hold WHERE model=?", (model,)).fetchone()[0]
+        hold = route_hold
         count, oldest = db.execute("""SELECT COUNT(*), MIN(accepted_at) FROM jobs
                                       WHERE model=? AND accepted_at>?""", (model, now - WINDOW)).fetchone()
         stopped = [item["paused"] for item in accounts.values()]
@@ -313,7 +314,7 @@ class Ledger:
                                  AND state IN ('queued','running','offered') GROUP BY state""", (model,)))
         waiting = db.execute("SELECT COUNT(*) FROM jobs WHERE model=? AND state='queued' AND transport<>?",
                              (model, self.routes[model])).fetchone()[0]
-        return dict(transport=self.routes[model], paused=hold, remote_remaining=None,
+        return dict(transport=self.routes[model], paused=hold, route_paused=route_hold, remote_remaining=None,
                     accounts={"total": len(accounts), "paused": sum(1 for reason in stopped if reason)},
                     local_dispatches_5h=count, local_cap_5h=cap, active=counts,
                     different_transport_queued=waiting,
@@ -394,7 +395,8 @@ class Ledger:
 
     def accounts_view(self):
         usage, accounts = self.dispatch_status(MODELS[0])
-        return {"object": "list", "paused": usage["paused"], "data": list(accounts.values())}
+        return {"object": "list", "paused": usage["paused"], "route_paused": usage["route_paused"],
+                "data": list(accounts.values())}
 
     def account_control(self, account, pause):
         model = MODELS[0]

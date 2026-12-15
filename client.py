@@ -126,6 +126,10 @@ def request(method, path, body=None, key=None, wait=0):
         elif path.startswith("/v1/accounts/"):
             if not account_row(result) or result["account"] != path.split("/")[3]:
                 raise bad
+        elif path.startswith(f"/v1/quota/{MODELS[0]}/"):
+            if ("paused" not in result or result["paused"] is not None and not isinstance(result["paused"], str)
+                    or not isinstance(result.get("transport"), str) or type(result.get("local_dispatches_5h")) is not int):
+                raise bad
         elif path.split("?")[0].endswith("/runs"):
             if result.get("object") != "list" or not isinstance(result.get("data"), list):
                 raise bad
@@ -211,6 +215,12 @@ def invoke(name, args):
         return request("GET", path + "/runs" + (f"?after={after}" if after else ""))
     wait = args.get("wait", 0)
     return request("GET", path + (f"?wait={wait}" if wait else ""), wait=wait)
+
+
+def route_control(action):
+    if action not in ("pause", "resume"):
+        raise ValueError("Invalid dispatch action.")
+    return request("POST", f"/v1/quota/{MODELS[0]}/{action}", {})
 
 
 def account_control(account, action):
@@ -320,6 +330,8 @@ def main(argv=None):
     commands.add_parser("account-pause", help="Pause this worker account.").add_argument("account")
     commands.add_parser("account-resume", help="Resume this worker account.").add_argument("account")
     commands.add_parser("quota", help="Read local quota status.")
+    commands.add_parser("pause", help="Pause dispatch for the entire route.")
+    commands.add_parser("resume", help="After checking earlier jobs, release the route hold. Account holds remain.")
     commands.add_parser("device-status", help="Inspect Pickle device/app readiness.").add_argument(
         "--account", default=argparse.SUPPRESS)
     commands.add_parser("device-observe", help="Inspect current visible UI texts and approval state.").add_argument(
@@ -339,6 +351,8 @@ def main(argv=None):
             args["prompt"] = sys.stdin.buffer.read(MAX_PROMPT + 1).decode("utf-8")
         if command in ("account-pause", "account-resume"):
             result = account_control(args["account"], command.removeprefix("account-"))
+        elif command in ("pause", "resume"):
+            result = route_control(command)
         elif command == "status":
             result = status()
         elif command == "device-status":

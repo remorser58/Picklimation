@@ -13,6 +13,7 @@ import uuid
 
 import client
 import local_mcp
+import service_proxy
 
 SHORT = "pickle"
 CLI_NAME = "Picklimation"
@@ -361,6 +362,35 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--json", action="store_true")
     ask.add_argument("-o", "--output", help="Write answer text to file.")
 
+    cmds.add_parser("services", help="List Pickle services, actions and required fields as JSON.")
+    lookup = cmds.add_parser("service-get", help="Read the result of a service request without sending again.")
+    lookup.add_argument("service", choices=[*service_proxy.SERVICES, "batch"])
+    lookup.add_argument("id")
+    lookup.add_argument("--index", type=int, default=argparse.SUPPRESS, help="One-based batch index.")
+    lookup.add_argument("--contains", default=argparse.SUPPRESS, help="Filter stored rows locally.")
+    lookup.add_argument("--wait", type=int, default=0, help="Wait up to 25 seconds.")
+    batch = cmds.add_parser("batch", help="Send 1 to 8 related service lookups in one Pickle turn.")
+    batch.add_argument("items", help="JSON array of service requests, or - to read stdin.")
+    batch.add_argument("--key", default=argparse.SUPPRESS)
+    batch.add_argument("--account", default=argparse.SUPPRESS)
+    batch.add_argument("--wait", type=int, default=0)
+    for name in ("booking", "service"):
+        proxy = cmds.add_parser(name, help="네이버 예약 프록시" if name == "booking" else "피클 연결 서비스 프록시")
+        if name == "booking":
+            proxy.set_defaults(service="booking")
+            proxy.add_argument("action", choices=service_proxy.SERVICES["booking"][1])
+            proxy.add_argument("place")
+        else:
+            proxy.add_argument("service", choices=[s for s in service_proxy.SERVICES if s != "booking"])
+            proxy.add_argument("action", help="See pickle services for actions and required arguments.")
+            proxy.add_argument("query", nargs="?", default=argparse.SUPPRESS)
+        options = ("booking_url",) if name == "booking" else ("checkout", "origin", "service_name")
+        for option in (*options, "date", "time", "account", "key"):
+            proxy.add_argument("--" + option.replace("_", "-"), default=argparse.SUPPRESS)
+        proxy.add_argument("--party-size", type=int, default=argparse.SUPPRESS)
+        proxy.add_argument("--max-age", type=int, default=argparse.SUPPRESS, help="Accept a recent public lookup, in seconds (0–300).")
+        proxy.add_argument("--wait", type=int, default=0, help="Wait up to 25 seconds. Default returns a receipt immediately.")
+
     repl = cmds.add_parser("repl", help="Start interactive REPL session.")
     repl.add_argument("--account")
     repl.add_argument("--role", choices=client.ROLES, default="worker")
@@ -438,6 +468,19 @@ def main(
             value = args.get(option)
             if value is not None and not value.strip():
                 raise CliUsageError(f"--{option} cannot be empty.")
+        if cmd in ("services", "service-get", "booking", "service", "batch"):
+            if cmd in ("booking", "service", "batch"):
+                if cmd == "batch":
+                    payload = _read_stdin_text(in_s, client.MAX_PROMPT) if args['items'] == '-' else args['items']
+                    args['items'] = client.decode(payload.encode('utf-8'))
+                suffix = args.pop("service", "batch")
+                args.setdefault("key", "cli-" + uuid.uuid4().hex)
+            else:
+                suffix = "get" if cmd == "service-get" else "services"
+            receipt = client.invoke(f"{SHORT}_proxy_{suffix}", args)
+            _emit(out_s, receipt, True)
+            state = receipt.get("state")
+            return exit_code_for_code(state) if state in FINAL_STATES and state != "completed" else EXIT_OK
         if cmd == "ask":
             return _run_ask(args, in_s, out_s, err_s)
         if cmd == "repl":

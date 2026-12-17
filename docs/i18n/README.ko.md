@@ -12,6 +12,27 @@
 
 ---
 
+## 피클 서비스 프록시
+
+Mac에서는 iPhone 미러링을 열고 피클의 대화 화면을 맨 앞으로 옮기세요. `python3 -B pickle2api.py setup --backend mirroring`으로 설정하고 `python3 -B pickle2api.py inspect`로 전송 없이 화면 인식 상태를 확인합니다. 미러링은 실험 기능입니다. 준비 상태만으로 답변 수신이나 개별 서비스의 계정 연결을 보장할 수 없습니다.
+
+자동 입력이 어려우면 서버를 멈추고 `python3 -B pickle2api.py setup --backend connector`를 사용하세요. 두 방식 모두 `python3 -B pickle2api.py serve`로 서버를 시작합니다. 수동 전달 시에는 별도 터미널에서 `python3 -B pickle2api.py relay`를 실행하고 요청을 검토해 피클에 전달하세요. 답변을 붙여넣고 새 줄에 `/done`을 입력해 확인하면 한 건이 끝납니다.
+
+[피클의 연결 서비스](https://play.google.com/store/apps/details?id=com.pickle.client&hl=ko)에 대한 조회·요약·초안 요청입니다. 목록은 요청 형식이며 계정별 권한과 결과는 앱에서 확인하세요. 결제, 예약 확정, 통화, 메시지 발송은 직접 승인해야 합니다. 아래 마지막 명령의 `$ID`는 묶음 요청에서 반환된 작업 ID입니다.
+
+~~~sh
+python3 -B pickle2cli.py services
+python3 -B pickle2cli.py booking search '성수역 한식' --key dinner-01
+python3 -B pickle2cli.py service calls draft '통신사 요금제 변경 문의'
+python3 -B pickle2cli.py service gmail summary '이번 주 회의'
+python3 -B pickle2cli.py batch '[{"service":"map","action":"route","origin":"서울역","query":"강남역"},{"service":"booking","action":"search","place":"강남역 한식"}]'
+python3 -B pickle2cli.py service-get batch "$ID" --index 1
+~~~
+
+`python3 -B config.py lead`가 서비스 전용 MCP 설정을 출력합니다. `pickle_ready`로 기본 계정을 확인하고 `pickle_proxy_services`에서 필드를 조회하세요. `pickle_proxy_booking` 등에서 대기 시간이 지나면 `next`를 그대로 `pickle_proxy_get`에 넘기면 됩니다. HTTP 클라이언트는 `http://127.0.0.1:8085/mcp`와 `~/.picklimation/lead.key`를 사용합니다. 리드끼리는 기본 계정의 결과를 공유합니다. 기기 조작·작업공간 접근은 소유자 전용입니다.
+
+서버의 개인 작업 원장에 요청과 답변이 저장됩니다. 선택 기능인 Bun 기록기 `omation-memory.ts`를 쓰려면 실행 파일의 절대 경로를 `OMATION_MEMORY_WRITER`로 지정하세요. 기존 `~/.local/bin/omation-memory`가 있으면 자동 사용합니다. 민감한 기록을 외부 메모리에 남기지 않으려면 서버 시작 전에 `export OMATION_MEMORY_WRITER=off`를 설정하세요.
+
 ## 1. 연결 방식과 준비 조건
 
 로컬 ADB를 쓰려면 `adb devices`에서 기기 번호를 확인하고 해당 기기에서 ADB Keyboard(`com.android.adbkeyboard/.AdbIME`)를 선택하세요. 입력 원문을 확인할 수 없으면 전송하지 않습니다. 키보드를 사용할 수 없으면 DroidPod를 선택하세요.

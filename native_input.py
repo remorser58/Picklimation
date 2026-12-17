@@ -5,14 +5,16 @@ from typing import Final, TypedDict
 import xml.etree.ElementTree as ET
 
 
-SEND: Final = r"^(?:send(?: message)?|(?:메시지\s*)?(?:보내기|전송))$"
+SEND: Final = r"^(?:send(?: message)?|(?:(?:피클에게|메시지|질문)\s*)?(?:보내기|전송))$"
 # A Send button also appears on feedback forms. Require evidence on the field itself.
 CHAT: Final = (r"(?:^|[^a-z0-9])(?:chat|conversation)(?:[ _.-]*(?:input|field|composer|message|prompt|text|box|edit))*"
-               r"(?:$|[^a-z0-9])|채팅|대화(?:창|\s*입력)|(?:ask|질문하기)\s*(?:pickle|keyring|피클|키링)")
+               r"(?:$|[^a-z0-9])|채팅|대화(?:창|\s*입력)|(?:ask|질문하기)\s*(?:pickle|keyring|피클|키링)"
+               r"|피클(?:에게|한테|과)\s*(?:무엇이든\s*)?(?:말|질문|물어|요청|메시지|대화)"
+               r"|(?:^|\s)피클\s*메시지\s*입력")
 FOREIGN: Final = (r"search|password|passcode|verification|phone|otp|feedback|support|contact|comment|review|report"
-                  r"|검색|비밀번호|인증|전화번호|문의|고객\s*센터|건의|피드백|신고|리뷰|댓글")
+                  r"|recipient|invite|share|friend|받는\s*사람|친구|공유|초대|검색|비밀번호|인증|전화번호|문의|고객\s*센터|건의|피드백|신고|리뷰|댓글")
 ASSISTANT: Final = (r"(?:^|[./:_-])(?:assistant(?:[_-]?(?:message|answer|reply|response))?|답변"
-                    r"|(?:bot|ai|incoming|received)[_-]?(?:message|answer|response))"
+                    r"|(?:pickle|bot|ai|incoming|received)[_-]?(?:message|answer|response))"
                     r"(?:[_-]?(?:text|body|content))?(?:[._-][0-9]+)?$")
 USER: Final = (r"(?:^|[./:_-])(?:user(?:[_-]?(?:message|prompt))?|outgoing[_-]?message|sent[_-]?message|사용자)"
                r"(?:[_-]?(?:text|body|content))?(?:[._-][0-9]+)?$")
@@ -20,7 +22,7 @@ MESSAGE: Final = r"(?:^|[./:_-])(?:message|bubble|chat|메시지)(?:[_-]?(?:text
 
 
 RESPONSE_DONE: Final = ("completed", "complete", "done", "responsecomplete", "responsecompleted",
-                        "답변완료", "응답완료", "생성완료", "답변생성완료")
+                        "피클답변완료", "답변작성완료", "답변완료", "응답완료", "생성완료", "답변생성완료")
 
 
 class _TextRows(TypedDict):
@@ -86,7 +88,8 @@ def android_screen(root: ET.Element, package: str) -> AndroidScreen:
         enabled = node.get("enabled", "true") == "true"
         if cls.endswith("EditText") or node.get("editable") == "true":
             if enabled:
-                fields.append((node, " ".join([name, desc, node.get("hint", "")])))
+                hint = node.get("hint", "") or (value if node.get("showing-hint-text") == "true" else "")
+                fields.append((node, " ".join([name, desc, hint])))
             continue
         if cls.endswith("ProgressBar"):
             screen["busy"] = True

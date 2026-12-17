@@ -41,6 +41,10 @@ FAILURE_SECONDS = 60
 AUTO_KEY_SECONDS = 2 * 86400
 AUTO_KEYS = ("CREATE TABLE IF NOT EXISTS auto_keys(base TEXT PRIMARY KEY, key TEXT NOT NULL, "
              "idem TEXT NOT NULL, used_at INTEGER NOT NULL, told_at INTEGER)")
+SERVICE_JOBS = ("CREATE TABLE IF NOT EXISTS service_jobs(job TEXT PRIMARY KEY, service TEXT NOT NULL, "
+                "action TEXT NOT NULL, search_url TEXT)")
+SERVICE_READS = ("CREATE TABLE IF NOT EXISTS service_reads("
+                 "idem TEXT PRIMARY KEY, job TEXT NOT NULL, scope TEXT NOT NULL, generation TEXT NOT NULL, plan TEXT)")
 DEFAULT_ACCOUNT = "default"
 MAX_ACCOUNTS = 32
 ACCOUNT_NAME = "[a-z0-9][a-z0-9_-]{0,31}"
@@ -165,6 +169,7 @@ class Ledger:
         self._arrivals = 0
         self.stop = threading.Event()
         self.path, self.clock = Path(path).absolute(), clock
+        self.read_generation = uuid.uuid4().hex
         if create:
             self.path.touch(0o600, exist_ok=False)
         self.identity = self._check()
@@ -196,6 +201,8 @@ class Ledger:
                 if set(dict(db.execute("SELECT model,reason FROM hold"))) != set(MODELS):
                     raise RuntimeError("Invalid pause records")
                 db.execute(AUTO_KEYS)
+                db.execute(SERVICE_JOBS)
+                self._index_reads(db)
         self.routes = dict.fromkeys(MODELS, route)
         self.caps = caps or {}
         self.conversations = ConversationMemory(self, 'pickle')
@@ -223,6 +230,13 @@ class Ledger:
             db.execute("CREATE TABLE IF NOT EXISTS hold(model TEXT PRIMARY KEY, reason TEXT)")
             db.executemany("INSERT OR IGNORE INTO hold(model) VALUES (?)", [(m,) for m in MODELS])
             db.execute(AUTO_KEYS)
+            db.execute(SERVICE_JOBS)
+            self._index_reads(db)
+
+    @staticmethod
+    def _index_reads(db: sqlite3.Connection) -> None:
+        db.execute(SERVICE_READS)
+        db.execute("CREATE INDEX IF NOT EXISTS service_match ON jobs(fingerprint,transport,created_at DESC)")
 
     def recover_device(self):
         """Called while holding the server instance lock, before accepting new requests."""
@@ -451,32 +465,54 @@ class Ledger:
             self.rouse()
         return result
 
-    def submit(self, key, data):
+    def submit(self, key, data, *, proxy=None, scope="owner", share=False, max_age=0, plan=None):
         require(isinstance(key, str) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", key),
                 "invalid_idempotency_key")
         fields = normalize(data)
         model, role, prompt, ttl, access = fields[:5]
         account = data.get("account")
-        fingerprint = digest(list(fields))
+        fingerprint = digest(list(fields) if proxy is None else [proxy, *fields])
+        idem = digest(key if scope == "owner" else [scope, key])
         with self.tx() as db:
             now = int(self.clock())
             self._expire(db, now)
-            old = db.execute("SELECT * FROM jobs WHERE idem=?", (digest(key),)).fetchone()
+            old = db.execute("SELECT * FROM jobs WHERE idem=?", (idem,)).fetchone()
+            if old is None:
+                old = db.execute("SELECT j.* FROM service_reads r JOIN jobs j ON j.id=r.job WHERE r.idem=?",
+                                 (idem,)).fetchone()
             if old:
                 require(old["fingerprint"] == fingerprint, "idempotency_conflict", 409)
-                return public(old), False
+                if scope == "lead":
+                    require(old["transport"] == self.routes[model], "pickle_transport_changed", 409)
+                return {**public(old), **({"delivery": "replay"} if proxy else {})}, False
+            if proxy is not None and proxy[2] is not None:
+                require(proxy[2] > now, "booking_time_passed")
+                ttl = min(ttl, proxy[2] - now)
             accounts = self._accounts(db, model, now)
             require(not is_device_transport(self.routes[model])
                     or account is None or account in self.device_accounts, "device_account_unsupported", 400)
             require(account is None or account in accounts, "unknown_account", 404)
+            # Match and reserve the caller's key in the same IMMEDIATE transaction as dispatch.
+            # An unpinned pool request cannot establish the identity of its next worker.
+            if proxy and share and (account or len(accounts) == 1):
+                hit = db.execute("""SELECT j.* FROM jobs j JOIN service_reads r ON r.idem=j.idem
+                    WHERE j.fingerprint=? AND j.transport=? AND r.scope=? AND r.generation=?
+                    AND (j.state IN ('queued','offered','running') OR
+                         (? > 0 AND j.state='completed' AND j.ended_at BETWEEN ? AND ? AND j.deadline>?))
+                    ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1""",
+                    (fingerprint, self.routes[model], scope, self.read_generation,
+                     max_age, now-max_age, now, now)).fetchone()
+                if hit:
+                    db.execute("INSERT INTO service_reads VALUES(?,?,?,?,NULL)", (idem, hit['id'], scope, self.read_generation))
+                    return {**public(hit), "delivery": "cached" if hit['state']=='completed' else "joined"}, False
             root_id = self._binding(model, role, access)
             usage = self._usage(db, model, now, accounts)
-            paused, scope = usage["paused"], "route"
+            paused, hold_scope = usage["paused"], "route"
             if not paused and account:
-                paused, scope = accounts[account]["paused"], "account"
+                paused, hold_scope = accounts[account]["paused"], "account"
             if paused:
                 raise Problem(429 if paused in ("quota_exhausted", "local_dispatch_cap", "account_dispatch_cap")
-                              else 409, paused, scope=scope)
+                              else 409, paused, scope=hold_scope)
             runners = getattr(self, "device_runners", None)
             if runners:
                 # The runner snapshots are in memory. Never probe a device inside a transaction.
@@ -489,8 +525,13 @@ class Ledger:
             job_id = str(uuid.uuid4())
             db.execute("""INSERT INTO jobs(id,idem,fingerprint,model,role,transport,state,created_at,
                           deadline,prompt,workspace,root_id,exec,account) VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
-                       (job_id, digest(key), fingerprint, model, role, self.routes[model], now, now + ttl, prompt,
+                       (job_id, idem, fingerprint, model, role, self.routes[model], now, now + ttl, prompt,
                         "write" if access == "exec" else access, root_id, int(access == "exec"), account))
+            if proxy is not None:
+                service, action, _, url = proxy
+                db.execute("INSERT INTO service_jobs VALUES(?,?,?,?)", (job_id, service, action, url))
+                db.execute("INSERT INTO service_reads VALUES(?,?,?,?,?)", (idem, job_id, scope, self.read_generation,
+                                                                         json.dumps(plan) if plan else None))
             self.conversations.stage(db, job_id, key, prompt)
             item = public(self._row(db, job_id))
         with self._arrived:
@@ -674,7 +715,11 @@ class Ledger:
                  if networked else "No other tool, provider, paid action or external service.") +
                 (f" Its commands {reach}." if mode == "exec" else ""))
             instructions = INTRO[row["role"]] + " " + notice
-            if self.profile is not None:
+            service = db.execute("SELECT service,action FROM service_jobs WHERE job=?", (id,)).fetchone()
+            if service:
+                import service_proxy
+                instructions = service_proxy.instructions(*service)
+            elif self.profile is not None:
                 instructions = (self.profile.text + "\n\n# Assignment\n\n" + INTRO[row["role"]] + " "
                                 + self.profile.assignment(mode, reach))
             if mode == "exec" and not self.exec_writes_project(model):

@@ -46,3 +46,11 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"pickle2api","messages":[{"role":"user","content":"오늘 일정 요약해 줘"}]}'
 ```
+
+## Service proxy on the owner port
+
+- `GET /v1/pickle/services` lists request schemas, required fields and reusable actions. `GET /v1/pickle/{service}` describes one service.
+- `POST /v1/pickle/{service}` requires the owner token and an `Idempotency-Key`. Example body for `booking` is `{"action":"search","place":"서울역 한식"}`. Use `batch` with an `items` array of one to eight related queries on a single account. A batch shares one Pickle conversation turn.
+- `GET /v1/pickle/{service}/{id}?wait=25` retrieves the result. HTTP wait is 0–25 seconds. With `service-get`, use `--contains` to filter locally or `--index` for a one-based batch index. Treat partial results and missing entries as unverified. Availability, prices and payment totals are reported by Pickle.
+- `delivery` is submitted, joined, cached, replay or retrieved. Public reads can share pending work. Set `max_age` to 1–300 seconds to reuse recent public results within the same process, account, transport and scope. Private reads and time-sensitive availability require a fresh key for a new lookup. A repeated key with changed arguments returns 409.
+- `POST /mcp` on 8085 serves only the lead catalog with a separate `lead.key`. Use `pickle2api.py lead` for stdio. Lead reads wait up to 45 seconds by default (maximum 120). Pass pending `next` to `pickle_proxy_get`. Leads share the default account and can read sensitive information. Keep owner, lead and worker credentials separate. The connector endpoint on 8086 still serves workers.

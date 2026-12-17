@@ -27,7 +27,7 @@ WORKER_FRESH_SECONDS = 60  # Allow two full 25-second reserve waits and scheduli
 SESSION_HELP = {
     "browser_composer_unavailable": "현재 페이지에 채팅 입력창과 전송 버튼이 없습니다. 앱 소개 페이지 대신 대화 URL을 지정하거나 기기 연결을 사용하세요.",
     "browser_draft_present": "선택한 채팅의 작성 중인 내용을 저장하거나 지운 뒤 다시 확인하세요.",
-    "connector_requires_worker": "커넥터에서 작업 예약을 시작한 뒤 status를 다시 확인하세요.",
+    "connector_requires_worker": "작업자를 연결하거나 다른 터미널에서 pickle2api relay를 실행하세요. 이후 status로 다시 확인하세요.",
     "adb_unicode_input_required": "대상 기기에서 ADB Keyboard를 선택하거나 DroidPod를 사용하세요.",
     "aside_missing": "Aside CLI를 찾을 수 없습니다. Aside를 설치하거나 PATH 또는 ~/.local/bin/aside를 확인하세요.",
     "aside_unavailable": "Aside에 연결할 수 없습니다. Aside 앱을 실행한 뒤 다시 시작하세요.",
@@ -35,14 +35,19 @@ SESSION_HELP = {
     "aside_tab_unavailable": "Aside 프로필 ID를 aside host profiles로 확인한 뒤 다시 시작하세요.",
     "cdp_unavailable": "Chrome/Chromium을 --remote-debugging-port=9222로 실행한 뒤 다시 시작하세요.",
     "chrome_profile_refused": "Default 또는 Profile N 형식의 Chrome 프로필 디렉터리를 지정하세요.",
-    "action_approval_required": "결제·예약·구독 해지·전화 승인 프롬프트는 직접 확인한 뒤 진행하세요.",
+    "action_approval_required": "결제·예약·연락·공유 등은 피클에서 직접 확인하세요. 자동 승인하지 않습니다.",
+    "login_required": "피클에서 로그인하고 초기 설정을 마치세요.",
+    "quota_exhausted": "피클의 일일 한도 안내를 확인하고 사용 가능해지면 직접 재개하세요.",
+    "device_composer_unavailable": "피클과의 대화 화면을 열고 입력 중인 글이나 팝업이 있는지 확인하세요.",
+    "device_app_not_installed": "선택한 기기의 피클 설치와 앱 경로를 확인하세요.",
+    "device_app_not_running": "기기에서 피클 앱을 열고 채팅 화면을 맨 앞으로 가져오세요.",
 }
 
 
 def normalize(data):
     """Aliases change the advertised name, never the destination or old request bytes."""
     if isinstance(data, dict) and isinstance(data.get("model"), str):
-        if data["model"].casefold() in (ALIAS, "pickle", "pickle2api", "picklimation"):
+        if data["model"].casefold() in (ALIAS, "pickle", MODEL):
             return {**data, "model": MODEL}
     return data
 
@@ -63,7 +68,8 @@ def capabilities(db):
         "model_aliases": [ALIAS, MODEL],
         "endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/models",
                       "/v1/readiness", "/v1/health", "/v1/device/status",
-                      "/v1/device/observe", "/v1/device/control", "/v1/workspace"],
+                      "/v1/device/observe", "/v1/device/control", "/v1/workspace",
+                      "/v1/pickle/services", "/v1/pickle/booking", "/v1/pickle/batch", "/mcp"],
         "backend": kind,
         "device_binding": route.partition(":")[2] if device else None,
         "browser_session": browser_session(db) if kind in ("aside", "cdp") else None,
@@ -86,18 +92,23 @@ def capabilities(db):
     }
 
 
-def readiness(db):
+def readiness(db, *, account=None):
     route = db.routes[MODEL]
     quota, accounts = db.dispatch_status(MODEL)
-    eligible = {name for name, account in accounts.items() if not account["paused"]}
+    if account is not None:
+        accounts = {account: accounts[account]}
+    paused = quota["paused"] or (accounts[account]["paused"] if account is not None else None)
+    eligible = {name for name, info in accounts.items() if not info["paused"]}
     observation = getattr(db, "_connection_status", None)
-    seen = observation.snapshot(route, eligible=eligible) if observation else {}
+    seen = observation.snapshot(route, eligible=eligible, account=account) if observation else {}
     reply_seen = seen.get("reply_seen_at")
     if is_device_transport(route):
         kind = route.partition(":")[0]
         profiles = {}
         runners = getattr(db, "device_runners", {})
         for name, runner in runners.items():
+            if name not in accounts:
+                continue
             status = runner.status()
             hold = quota["paused"] or accounts[name]["paused"]
             if hold:
@@ -105,20 +116,20 @@ def readiness(db):
             profiles[name] = status
         candidates = [s for name, s in profiles.items() if name in eligible]
         state = next((s for s in candidates if s["ready"]),
-                     candidates[0] if candidates else profiles.get(DEFAULT_ACCOUNT, {
+                     candidates[0] if candidates else profiles.get(account or DEFAULT_ACCOUNT, {
                          "ready": False, "code": "device_starting", "provider": MODEL, "transport": kind
                      })).copy()
         reply_seen = max((s["reply_seen_at"] for s in profiles.values() if s.get("reply_seen_at") is not None),
                          default=reply_seen)
         state["device_accounts"] = profiles
     else:
-        live = [] if quota["paused"] else seen.get("ready_accounts", [])
+        live = [] if paused else seen.get("ready_accounts", [])
         state = {"ready": bool(live), "code": "ready" if live else "connector_requires_worker",
                  "provider": MODEL, "transport": route, "ready_accounts": live}
     result = {"object": ALIAS + ".readiness", **state,
               "provider_live_verified": reply_seen is not None, "reply_seen_at": reply_seen}
-    if quota["paused"]:
-        result.update(ready=False, code=quota["paused"])
+    if paused:
+        result.update(ready=False, code=paused)
     if not result["ready"]:
         import server
         code = result["code"]
@@ -351,7 +362,11 @@ def connection_info(home, config):
     if config.get("workspace"):
         print(f"작업 폴더  {config['workspace']}")
     if config["backend"] == "connector":
-        print("커넥터 작업자가 reserve를 호출해야 요청을 처리할 수 있습니다.")
+        print("MCP 작업자 연결 또는 수동 전달  pickle2api relay --home " + shlex.quote(str(home)))
+    if config["backend"] == "macos":
+        from device_bridge import MIRRORING_APP
+        if config.get("app_path") == MIRRORING_APP:
+            print("iPhone 미러링에서 피클 대화 화면을 앞으로 가져오세요. 접근성 정보가 부족하면 전달을 중단합니다.")
     if config["backend"] == "droid" and not config.get("droidpod_url"):
         print("한국어와 여러 줄을 입력하려면 대상 기기에서 ADB Keyboard를 선택하세요.")
     if config["backend"] in ("aside", "cdp"):
@@ -414,16 +429,21 @@ def start_menu(current, config, args):
         if app:
             opts.append(("macos", f"Pickle 앱 직접 제어 ({app})"))
         if devices:
-            opts.append(("droid", f"Android Pickle 사용 (연결된 기기 {len(devices)}대)"))
-        opts.append(("connector", "커넥터 / MCP 작업자 연결"))
+            opts.append(("droid", f"Android 피클 사용 (연결된 기기 {len(devices)}대)"))
+        opts.append(("connector", "커넥터 / MCP 작업자 또는 수동 전달 (relay)"))
         if not devices:
             opts.append(("droid", "Android 기기 연결 방법 확인"))
         if sys.platform == "darwin" and not app:
             opts.append(("macos", "Pickle 앱 설치 경로 확인"))
+        from device_bridge import MIRRORING_APP
+        if sys.platform == "darwin" and Path(MIRRORING_APP).is_dir():
+            opts.append(("mirroring", "iPhone 미러링에서 피클 연결 (실험 기능)"))
         if args.url:
             opts.extend([("aside", "대화 URL로 Aside 연결 (실험 기능)"),
                          ("cdp", "대화 URL로 Chrome CDP 연결 (실험 기능)")])
         config["backend"] = choose(PRODUCT + " · 연결 방식 선택", opts)
+        if config["backend"] == "mirroring":
+            config.update(backend="macos", app_path=MIRRORING_APP)
     if config["backend"] == "macos":
         path = discover_macos_app(config.get("app_path"))
         if not path:
@@ -489,6 +509,13 @@ def diagnose(home, config):
                     issues.append(f"[{target.account}] DroidPod 키 파일 경로와 권한(0600)을 확인하세요.")
             elif not adb_path() or target.adb_serial not in serials:
                 issues.append(f"[{target.account}] adb devices에서 선택한 기기의 연결과 USB 디버깅 승인을 확인하세요.")
+            else:
+                from device_bridge import DeviceBridge, DeviceError
+                try:
+                    DeviceBridge(target, home).check_installation()
+                except DeviceError as exc:
+                    import server
+                    issues.append(f"[{target.account}] " + (SESSION_HELP.get(exc.code) or server.HINTS[exc.code]))
     elif backend == "aside":
         if not aside_command():
             issues.append(SESSION_HELP["aside_missing"])
@@ -586,11 +613,11 @@ def run(argv=None):
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     parser = argparse.ArgumentParser(
         prog=ALIAS, description=PRODUCT + " · 피클 로컬 API 및 MCP 게이트웨이",
-        epilog="start  연결하고 실행  |  doctor  설치 점검  |  status  서버 상태  |  mcp  로컬 MCP 서버")
-    commands = ("start", "doctor", "manage", "setup", "serve", "status", "account-add", "account-remove", "mcp")
+        epilog="start  연결하고 실행  |  doctor  설치 점검  |  inspect  전송 없이 기기 확인  |  status  서버 상태  |  mcp  소유자용 MCP  |  lead  리드용 서비스 MCP  |  relay  수동 전달")
+    commands = ("start", "doctor", "inspect", "manage", "setup", "serve", "status", "account-add", "account-remove", "mcp", "lead", "relay")
     parser.add_argument("command", nargs="?", choices=commands, default="start" if interactive and not argsv else "serve")
     parser.add_argument("--home", type=Path, help="Private state directory.")
-    parser.add_argument("--backend", choices=("macos", "droid", "aside", "cdp", "connector"))
+    parser.add_argument("--backend", choices=("macos", "mirroring", "droid", "aside", "cdp", "connector"))
     parser.add_argument("--app-path", help="macOS Pickle.app path (default /Applications/Pickle.app).")
     parser.add_argument("--adb-serial", help="Android ADB device serial for --backend droid.")
     parser.add_argument("--droidpod-url", help="DroidPod Remote MCP URL for --backend droid.")
@@ -616,13 +643,13 @@ def run(argv=None):
         parser.error("--require-idle, --public-host and --no-workspace are serve options.")
     if args.no_workspace and (args.workspace or args.allow_write or args.allow_exec):
         parser.error("--no-workspace conflicts with workspace options.")
-    if args.command == "mcp":
+    if args.command in ("mcp", "lead"):
         import client
         if args.home:
             os.environ[MODEL.upper() + "_HOME"] = str(args.home.expanduser().absolute())
         if args.port:
             os.environ[MODEL.upper() + "_PORT"] = str(args.port)
-        client.serve(sys.stdin.buffer, sys.stdout.buffer)
+        client.serve(sys.stdin.buffer, sys.stdout.buffer, lead=args.command == "lead")
         return
     if os.name != "posix":
         parser.error("Picklimation supports macOS and Linux.")
@@ -634,6 +661,14 @@ def run(argv=None):
         parser.error("Pass a valid loopback port (1..65535) to --cdp-port.")
     home = (args.home or Path(os.getenv(MODEL.upper() + "_HOME") or server.DEFAULT_HOME)).expanduser().absolute()
     os.environ[MODEL.upper() + "_HOME"] = str(home)
+    if args.backend == "mirroring":
+        from device_bridge import MIRRORING_APP
+        if args.app_path or sys.platform != "darwin" or not Path(MIRRORING_APP).is_dir():
+            parser.error("iPhone 미러링이 설치된 Mac에서 --app-path 없이 사용하세요.")
+        args.backend, args.app_path = "macos", MIRRORING_APP
+    if args.command == "relay":
+        from relay import run_relay
+        return run_relay(home, read_config(home), args.account or DEFAULT_ACCOUNT)
     if args.command in ("account-add", "account-remove"):
         if not args.account or not valid_account(args.account):
             parser.error("Pass --account with a valid lowercase alias.")
@@ -737,6 +772,35 @@ def run(argv=None):
     session_profiles(config)
     if args.command == "doctor":
         return diagnose(home, config)
+    if args.command == "inspect":
+        from device_bridge import DeviceBridge, DeviceError
+        if config["backend"] not in ("droid", "macos"):
+            parser.error("기기 점검에는 --backend droid 또는 --backend mirroring 을 선택하세요.")
+        if config["backend"] == "droid" and not (config.get("adb_serial") or config.get("droidpod_url")):
+            connected = discover_adb_devices()
+            if len(connected) != 1:
+                parser.error("adb devices에서 USB 디버깅을 승인한 기기 한 대를 --adb-serial로 지정하세요.")
+            config["adb_serial"] = connected[0][0]
+        target = next((t for t in targets.resolve(config) if t.account == (args.account or DEFAULT_ACCOUNT)), None)
+        if not target:
+            parser.error("등록된 계정을 선택하세요.")
+        # Do not initialize a ledger, open an app, send input or print private screen text.
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = DeviceBridge(target, Path(tmp))
+            try:
+                if target.adb_serial:
+                    bridge.check_installation()
+                state = bridge.status()
+            except DeviceError as exc:
+                state = {"ready": False, "code": exc.code}
+            finally:
+                bridge.close()
+        code = state["code"]
+        print(json.dumps({"account": target.account, "transport": target.transport, "ready": state["ready"],
+                          "code": code, "hint": SESSION_HELP.get(code) or server.HINTS.get(code)}, ensure_ascii=False))
+        if not state["ready"]:
+            raise SystemExit(1)
+        return
     if args.command == "manage":
         if not interactive:
             parser.error("manage는 대화형 터미널에서 실행하세요.")

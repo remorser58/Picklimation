@@ -10,6 +10,23 @@
 
 **핔동화(Picklimation)**는 [피클(Pickle)](https://www.pickle.com/)을 로컬 OpenAI 호환 API와 MCP 서버로 연결합니다. [pickle2cli.py](docs/skills/pickle-cli/SKILL.md)로 터미널에서 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. macOS와 Linux에서 Python 3.10 이상으로 실행하며 외부 Python 패키지가 필요 없습니다.
 
+## Pickle service proxy
+
+Run `python3 -B pickle2api.py setup --backend mirroring` on a Mac with iPhone Mirroring, then bring Pickle to the foreground and run `python3 -B pickle2api.py inspect`. Start the gateway with `python3 -B pickle2api.py serve`. The experimental adapter requires an identifiable Pickle chat and message-specific completion information. If unavailable, switch the stopped server to `python3 -B pickle2api.py setup --backend connector`, start it again and run `python3 -B pickle2api.py relay` in a second terminal for one supervised turn.
+
+These requests use the configured Pickle account. The catalog describes supported request formats. Actual availability depends on the [services connected in Pickle](https://play.google.com/store/apps/details?id=com.pickle.client). Confirm payments, bookings, messages and calls yourself. Use the returned job ID as `$ID`.
+
+~~~sh
+python3 -B pickle2cli.py services
+python3 -B pickle2cli.py booking search '성수역 한식' --key dinner-01
+python3 -B pickle2cli.py service calls draft '통신사 요금제 변경 문의'
+python3 -B pickle2cli.py service gmail summary '이번 주 회의'
+python3 -B pickle2cli.py batch '[{"service":"map","action":"route","origin":"서울역","query":"강남역"},{"service":"booking","action":"search","place":"강남역 한식"}]'
+python3 -B pickle2cli.py service-get batch "$ID" --index 1
+~~~
+
+Generate a service-only stdio configuration with `python3 -B config.py lead` or connect over HTTP at `http://127.0.0.1:8085/mcp` with the Bearer token from `~/.picklimation/lead.key`. Use `pickle_ready` and `pickle_proxy_services` first. The lead key grants access to private results on the default account. Only share it with trusted clients. See [API details](API.md) and the [Korean guide](docs/i18n/README.ko.md).
+
 ## Connection requirements
 
 For local ADB, select ADB Keyboard (`com.android.adbkeyboard/.AdbIME`) on the intended device. The bridge checks the entered text before sending. Use DroidPod if you cannot enable that keyboard.
@@ -100,7 +117,7 @@ Generate the MCP config snippet with `python3 -B config.py omp`:
 ## Offline Verification & Release Build
 
 ```sh
-python3 -B -m unittest discover -s tests -v
+OMATION_MEMORY_WRITER=off python3 -B -m unittest discover -s tests -v
 python3 -B config.py connector connector.example.com > connector.openapi.json
 python3 -B tools/build_release.py --output /tmp/picklimation-dist
 ```

@@ -33,28 +33,36 @@ APP_NAME = "Pickle"
 MACOS_BUNDLE_ID = "com.pickle.client"
 ANDROID_PACKAGE = "com.pickle.client"
 DEFAULT_MACOS_APP = "/Applications/Pickle.app"
+MIRRORING_APP: Final = "/System/Applications/iPhone Mirroring.app"
+MIRRORING_BUNDLE: Final = "com.apple.ScreenContinuity"
 MAX_WIRE = 1024 * 1024
 DEVICE_SERIAL = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 ADB_IME: Final = (b"com.android.adbkeyboard/.AdbIME", b"com.android.adbkeyboard/com.android.adbkeyboard.AdbIME")
 
 APPROVAL_MARKERS = (
-    "결제 확인", "결제 진행", "예약 확정", "예매 진행", "구독 해지", "예약 취소", "주문 확정",
+    "네이버페이로 결제", "Npay 결제", "본인 인증 요청", "인증을 진행해",
+    "구매를 진행할까요", "주문을 진행할까요", "친구에게 전송", "공유할 정보를 선택", "정보 제공 동의",
+    "선물 보내기 확인", "권한을 허용", "결제 확인", "결제 진행", "예약 확정", "예매 진행", "구독 해지", "예약 취소", "주문 확정",
     "전화 연결 확인", "통화 승인", "승인 요청", "승인하기", "결제하기", "통화 연결", "전화 걸기",
+    "예약을 확정할까요", "구매하시겠어요", "결제할까요",
     "Confirm payment", "Approve action", "Confirm purchase", "Place order", "Confirm cancellation",
     "Confirm booking", "Confirm reservation", "Confirm order", "Confirm call", "Cancel subscription",
 )
 QUOTA_MARKERS = (
-    "오늘 무료 한도", "한도 초과", "사용량 한도", "한도를 모두 사용",
+    "오늘의 이용 한도", "오늘 사용 가능한 횟수", "일일 사용 한도", "오늘 무료 한도", "한도 초과", "사용량 한도", "한도를 모두 사용",
     "Usage limit reached", "Daily limit reached", "Upgrade to continue",
 )
 LOGIN_MARKERS = (
-    "로그인이 필요", "전화번호 인증", "계정 로그인", "카카오로 시작하기",
-    "Apple로 로그인", "Google로 계속하기", "Sign in to Pickle", "Sign in",
+    "로그인이 필요", "전화번호 인증", "계정 로그인", "카카오로 시작하기", "Apple로 로그인", "Google로 계속하기",
+    "실명 인증이 필요", "초대 코드 입력", "초대가 필요", "서비스 이용 동의",
+    "본인인증이 필요", "Sign in to Pickle", "Sign in",
 )
-THINKING_MARKERS = ("생각 중", "답변 작성 중", "입력 중", "처리 중", "Thinking", "Generating", "Working...",
+THINKING_MARKERS = ("답변 생성 중", "작업 진행 중", "피클이 생각 중", "생각 중", "답변 작성 중", "입력 중", "처리 중", "Thinking", "Generating", "Working...",
                     "Stop generating", "Stop response", "생성 중지", "답변 중지", "작성 중지")
 BUSY_CONTROLS: Final = ("stop", "중지", "중단", "생성중단", "응답중단", "응답중지")
 APPROVAL_CONTROLS: Final = (
+    "네이버페이", "npay결제하기", "구매하기", "주문하기", "동의하고계속", "동의하기", "허용",
+    "본인인증", "인증하기", "공유하기", "선물보내기", "친구에게보내기", "예약확인", "전송승인",
     "결제", "주문", "구매", "승인", "확정", "예약하기", "송금", "전화걸기", "통화하기",
     "pay", "paynow", "purchase", "buy", "approve", "confirm", "call", "booknow", "transfer",
 )
@@ -214,6 +222,8 @@ class DeviceBridge:
         if target.transport == "macos" and target.bundle_id != MACOS_BUNDLE_ID:
             raise DeviceError("invalid_device_binding")
         self.target = target
+        self._mirroring = target.transport == "macos" and Path(target.app_path or DEFAULT_MACOS_APP).resolve() == Path(MIRRORING_APP)
+        self._bundle = MIRRORING_BUNDLE if self._mirroring else target.bundle_id
         self._adb_serial = target.adb_serial
         self._selection = threading.Lock()
         self.home = Path(home).resolve()
@@ -242,8 +252,8 @@ class DeviceBridge:
             raise DeviceError("macos_automation_unsupported")
         blocked = APPROVAL_MARKERS + LOGIN_MARKERS + QUOTA_MARKERS + THINKING_MARKERS
         config = {
-            "action": action, "bundle": self.target.bundle_id,
-            "mirroring": False, "identity": [],
+            "action": action, "bundle": self._bundle,
+            "mirroring": self._mirroring, "identity": ["피클", "pickle", "피클: 나만의 ai 에이전트", MACOS_BUNDLE_ID],
             "busy": BUSY_CONTROLS, "approvals": APPROVAL_CONTROLS, "appId": MACOS_BUNDLE_ID,
             "pid": (before or {}).get("pid"), "title": (before or {}).get("window_title"),
             "blocked": blocked, "spend": None,
@@ -416,6 +426,15 @@ class DeviceBridge:
             raise DeviceError("adb_unavailable")
         return res.stdout
 
+    def check_installation(self) -> None:
+        """Read installation and input state without opening Pickle or changing the IME."""
+        if self._adb_cmd("get-state").strip() != b"device":
+            raise DeviceError("adb_unavailable")
+        packages = self._adb_cmd("shell", "pm", "list", "packages", "--user", "current", ANDROID_PACKAGE)
+        if b"package:" + ANDROID_PACKAGE.encode() not in (line.strip() for line in packages.splitlines()):
+            raise DeviceError("device_app_not_installed")
+        self._require_ime()
+
     def _require_ime(self) -> None:
         method = self._adb_cmd("shell", "settings", "--user", "current", "get", "secure", "default_input_method")
         if method.strip() not in ADB_IME:
@@ -562,7 +581,7 @@ class DeviceBridge:
                     if not macos_app_exists(self.target.app_path):
                         raise DeviceError("device_app_not_installed")
                     try:
-                        subprocess.run(["open", "-b", self.target.bundle_id],
+                        subprocess.run(["open", "-b", self._bundle],
                                        check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
                     except (OSError, subprocess.SubprocessError):
                         raise DeviceError("device_unavailable") from None

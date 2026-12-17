@@ -20,6 +20,9 @@ To prepare a draft on GitHub, select the version tag in Offline CI and enable `d
 
 ## Health Checks & Diagnostics
 
+- Run `python3 -B pickle2api.py inspect` to check the selected device without sending a message. A working input field alone does not establish reply extraction.
+- For an interactive handoff, use `python3 -B pickle2api.py relay` with the connector backend. Confirm one answer with `/done` and `y`. Use `/uncertain` when delivery is unknown.
+
 - Offline environment verification: `python3 -B pickle2api.py doctor`
 - Live readiness probe: `python3 -B pickle2api.py status`
 - Interactive account holds & 5-hour quota inspection: `python3 -B pickle2api.py manage`
@@ -28,4 +31,4 @@ To prepare a draft on GitHub, select the version tag in Offline CI and enable `d
 
 - **Uncertain delivery**. Check the previous job and conversation in Pickle before resuming. Do not submit the same task with a new key. Run `python3 -B client.py accounts` with the server's home and owner port. If `route_paused` is set, use `python3 -B client.py resume`. Check the list again and use `python3 -B client.py account-resume NAME` only for a remaining account hold you have resolved. Resuming may release queued work. Bot Hub has its own holds, visible in `bothub.py doctor --only pickle`.
 - **Approval Gate (`action_approval_required`)**: Payment confirmations, reservation locks, subscription cancellations, and call approvals halt automation immediately and require direct human confirmation inside the Pickle UI.
-- **SQLite WAL & Instance Lock**: `server.lock` prevents two server instances from opening the same `--home` directory concurrently. Backups should only be taken while stopped (`jobs.sqlite3`, `owner.key`, `api-product.json`).
+- **SQLite WAL & Instance Lock**: `server.lock` prevents two server instances from opening the same `--home` directory concurrently. Backups should only be taken while stopped (`jobs.sqlite3`, `owner.key`, `lead.key`, worker keys, `api-product.json`).

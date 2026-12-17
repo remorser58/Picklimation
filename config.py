@@ -13,11 +13,13 @@ from worker import catalog, GUIDE
 
 def omp():
     home = Path(os.getenv("PICKLIMATION_HOME") or "~/.picklimation").expanduser().resolve()
+    from api_product import DEFAULT_PORT, read_config
+    port = os.getenv("PICKLIMATION_PORT") or str(read_config(home).get("port", DEFAULT_PORT))
     return {"mcpServers": {"picklimation": {
         "command": sys.executable,
         "args": ["-B", str(Path(__file__).resolve().with_name("client.py")), "mcp"],
         "env": {"PICKLIMATION_HOME": str(home),
-                "PICKLIMATION_PORT": os.getenv("PICKLIMATION_PORT", "8085")},
+                "PICKLIMATION_PORT": port},
     }}}
 
 
@@ -86,13 +88,20 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     commands = ap.add_subparsers(dest="target", required=True)
     commands.add_parser("omp")
+    commands.add_parser("lead", help="Generic MCP stdio configuration for Pickle-connected services only.")
     spec = commands.add_parser("connector")
     spec.add_argument("host", type=str.lower)
     spec.add_argument("--workspace", choices=("none", "read", "write", "exec"), default="none")
     spec.add_argument("--omp-profile", action="store_true", help="The server runs with --omp-profile.")
     args = ap.parse_args()
     try:
-        cfg = omp() if args.target == "omp" else connector(args.host, args.workspace, args.omp_profile)
+        if args.target == "lead":
+            cfg = omp()
+            entry = cfg["mcpServers"].pop("picklimation")
+            cfg["mcpServers"]["picklimation-lead"] = entry
+            entry["args"] = ["-B", str(Path(__file__).resolve().with_name("pickle2api.py")), "lead"]
+        else:
+            cfg = omp() if args.target == "omp" else connector(args.host, args.workspace, args.omp_profile)
     except ValueError as exc:
         ap.error(str(exc))
     print(json.dumps(cfg, ensure_ascii=False, indent=2))

@@ -1,5 +1,6 @@
 """Small stateless MCP surface shared with the JSON connector routes."""
 import json
+import mcp_wire
 import omp_profile
 import workspace
 from ledger import DEFAULT_ACCOUNT, OUTCOMES, VERSION, Problem, require
@@ -99,7 +100,14 @@ def rpc(db, model, request, *, account=DEFAULT_ACCOUNT, observe=None, explain=No
         return None  # notifications must never change a job
     if type(rid) not in (str, int):
         return error(-32600, "Invalid request id")
-    if method == "initialize":
+    modern = mcp_wire.modern(method, params)
+    if modern:
+        problem = mcp_wire.validate(rid, method, params)
+        if problem:
+            return problem
+    if method == "server/discover":
+        result = mcp_wire.discover(model, VERSION, GUIDE if db.profile is None else omp_profile.GUIDE)
+    elif method == "initialize":
         version = params.get("protocolVersion")
         result = {"protocolVersion":version if version in VERSIONS else VERSIONS[0],
                   "capabilities":{"tools":{"listChanged":False}},
@@ -131,4 +139,4 @@ def rpc(db, model, request, *, account=DEFAULT_ACCOUNT, observe=None, explain=No
                       "isError":True}
     else:
         return error(-32601, "Unknown method")
-    return {"jsonrpc":"2.0", "id":rid, "result":result}
+    return {"jsonrpc":"2.0", "id":rid, "result":mcp_wire.complete(method, result) if modern else result}

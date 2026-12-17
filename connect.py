@@ -76,7 +76,11 @@ def verify_file(path):
         raise SystemExit("본인 전용 일반 파일만 사용하세요. 링크는 허용하지 않습니다.")
 
 
-EARLIER = frozenset()
+# Generated v0.2.0 connectors, normalized to exclude the user's host.
+EARLIER = frozenset({
+    "77000a5388dea7c05e78578e21d781ad453c8911def54279113ac8d6c1096d93",
+    "0ffe952caf353720f2424fca0862c8b1eaebec228ce0b1797c19e550e1b05258",
+})
 
 
 def canonical(spec, host=None):

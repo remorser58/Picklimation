@@ -549,10 +549,10 @@ class CommandTests(Base):
             self.assertEqual(("/work/skill_read" in spec["paths"], spec["servers"][0]["url"]),
                              (profiled, "https://" + host))
         # A version edited by hand is the owner's, not a form any release generated.
-        spec["info"]["version"] = "0.3.0"
+        spec["info"]["version"] = "0.3.0+custom"
         path.write_text(json.dumps(spec))
         self.assertEqual(self.run_cli("connect.py", "--prepare", "--omp-profile").returncode, 1)
-        self.assertEqual(json.loads(path.read_text())["info"]["version"], "0.3.0")
+        self.assertEqual(json.loads(path.read_text())["info"]["version"], "0.3.0+custom")
         # A skill folder inside the project could be changed by its commands: the server does not start.
         overlap = self.run_cli("server.py", "serve", "--omp-profile", "--workspace", str(self.kit),
                                "--port", "45671", "--worker-port", "45672")
@@ -580,9 +580,8 @@ class CommandTests(Base):
             version = spec["info"]["version"]
             if version in ("0.2.0", "0.3.0", "0.4.0"):
                 found.add(connect.hashlib.sha256(connect.canonical(spec, "HOST").encode()).hexdigest())
-            if version == "0.4.0":
-                # The pool release changes only the worker spec's version. First compare its
-                # default form to the shipped 0.4 document, then exercise the alternate form.
+            if version in ("0.2.0", "0.4.0"):
+                # Check the shipped default before deriving its profile-enabled variant.
                 with mock.patch.object(config, "VERSION", version):
                     self.assertEqual(config.connector("connector.example.com"), spec)
                     profiled = config.connector("connector.example.com", skills=True)

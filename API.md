@@ -1,4 +1,4 @@
-# Pickle2api API (`v0.2.0`)
+# Pickle2api API (`v0.3.0`)
 
 Check `GET /v1/readiness` before creating a turn. A blocked device can return HTTP 503 without queuing a new job. An identical keyed replay can still retrieve a previous job. A connector reports readiness for 60 seconds after worker activity.
 

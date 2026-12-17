@@ -1,5 +1,7 @@
 """Offline tests for macOS Accessibility, Android ADB XML and DroidPod Remote MCP bridges."""
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
 import json
 from pathlib import Path
 import stat
@@ -9,6 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import api_product
 import device_bridge as dbmod
 from device_bridge import DeviceBridge, DeviceError, DeviceTarget, classify_texts
 
@@ -41,6 +44,38 @@ class DeviceBridgeTests(unittest.TestCase):
         self.assertEqual(classify_texts(["오늘 무료 한도를 모두 사용했어요."])[:2], ("quota_exhausted", False))
         self.assertEqual(classify_texts(["로그인이 필요합니다."])[:2], ("login_required", False))
         self.assertEqual(classify_texts(["답변입니다."])[:2], ("ready", True))
+
+    def test_mirroring_inspection_targets_screen_continuity_and_requires_pickle_identity(self):
+        mirror = self.root / "iPhone Mirroring.app"
+        mirror.mkdir()
+        calls = []
+
+        def inspect(cmd, **kwargs):
+            script = Path(cmd[-1]).read_text(encoding="utf-8")
+            config, _ = json.JSONDecoder().raw_decode(script.split("const cfg = ", 1)[1])
+            calls.append(config)
+            self.assertEqual(kwargs["input"], b"")
+            view = {"app_open": False, "has_composer": False, "texts": ["private screen text"]}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(view).encode(), stderr=b"")
+
+        output = io.StringIO()
+        with (patch.dict("os.environ", PICKLIMATION_HOME=str(self.home), OMATION_MEMORY_WRITER="off"),
+              patch.object(api_product.sys, "platform", "darwin"),
+              patch.object(dbmod, "MIRRORING_APP", str(mirror)),
+              patch.object(dbmod, "osascript_path", return_value="osascript"),
+              patch.object(dbmod.subprocess, "run", side_effect=inspect),
+              redirect_stdout(output), self.assertRaises(SystemExit) as stopped):
+            api_product.run(["inspect", "--backend", "mirroring"])
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["action"], "inspect")
+        self.assertTrue(calls[0]["mirroring"])
+        self.assertEqual(calls[0]["bundle"], "com.apple.ScreenContinuity")
+        self.assertEqual(calls[0]["appId"], "com.pickle.client")
+        self.assertIn("피클", calls[0]["identity"])
+        self.assertEqual(json.loads(output.getvalue())["code"], "device_app_not_running")
+        self.assertNotIn("private screen text", output.getvalue())
+        self.assertFalse((self.home / "jobs.sqlite3").exists())
 
     def test_macos_jxa_passes_prompt_via_stdin_and_deduplicates_by_receipt(self):
         bridge = DeviceBridge(DeviceTarget(transport="macos", app_path=str(self.app)), self.home)

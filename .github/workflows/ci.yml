@@ -77,7 +77,7 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
           unzip -q dist/*.zip -d "$RUNNER_TEMP/unpacked"
           cd "$RUNNER_TEMP"/unpacked/*
-          python -B -m unittest discover -s tests -p test_api_product.py -v
+          OMATION_MEMORY_WRITER=off python -B -m unittest -v tests.test_api_product tests.test_service_proxy tests.test_device_bridge
       - name: Upload reviewable source artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

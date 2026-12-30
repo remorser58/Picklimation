@@ -488,7 +488,7 @@ class BrowserBridge:
             url=self.url,
             aside_profile=target.aside_profile,
             chrome_profile=target.chrome_profile,
-            cdp_port=target.cdp_port or DEFAULT_CDP_PORT,
+            cdp_port=target.cdp_port,
         )
         if target.transport == "aside":
             if not isinstance(target.aside_profile, str) or not ASIDE_PROFILE.fullmatch(target.aside_profile):

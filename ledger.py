@@ -1,5 +1,5 @@
 """Durable, single-owner dispatch for Picklimation. No provider code or network access here."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import os
 from pathlib import Path
@@ -172,17 +172,9 @@ class Ledger:
         self.stop = threading.Event()
         self.path, self.clock = Path(path).absolute(), clock
         self.read_generation = uuid.uuid4().hex
-        try:
-            state_files.directory(self.path.parent)
-            if create:
-                os.close(host_os.create_private(self.path))
-            for suffix in ("-wal", "-shm", "-journal"):
-                sidecar = self.path.with_name(self.path.name + suffix)
-                if os.path.lexists(sidecar):
-                    host_os.check_private(sidecar)
-        except host_os.NotPrivate as exc:
-            raise RuntimeError(f"Unsafe job ledger storage. {exc}") from None
-        self.identity = self._check()
+        self._sidecars = tuple(self.path.with_name(self.path.name + suffix)
+                               for suffix in ("-wal", "-shm", "-journal"))
+        self.identity = self._check(create=create)
         wal_db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
         try:
             wal_db.execute("PRAGMA journal_mode=WAL")
@@ -273,13 +265,20 @@ class Ledger:
                            "OR transport LIKE 'aside:%' OR transport LIKE 'cdp:%')",
                            (now,))
 
-    def _check(self):
+    def _check(self, *, create=False):
         try:
+            state_files.directory(self.path.parent)
+            for sidecar in self._sidecars:
+                # SQLite removes these files when its last connection closes.
+                with suppress(FileNotFoundError):
+                    host_os.check_private(sidecar)
+            if create:
+                os.close(host_os.create_private(self.path))
             st = host_os.check_private(self.path)
-        except OSError:
+        except FileNotFoundError:
             raise RuntimeError("Missing job ledger. Restore it before serving.") from None
-        except host_os.NotPrivate:
-            raise RuntimeError("Unsafe job ledger. Expected a private regular file.") from None
+        except host_os.NotPrivate as exc:
+            raise RuntimeError(f"Unsafe job ledger storage. {exc}") from None
         return st.st_dev, st.st_ino
 
     @contextmanager
@@ -287,10 +286,10 @@ class Ledger:
         if self._check() != self.identity:
             raise RuntimeError("Job ledger changed")
         db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=5000")
-        db.execute("PRAGMA temp_store=MEMORY")
         try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA temp_store=MEMORY")
             if read_only:
                 db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")

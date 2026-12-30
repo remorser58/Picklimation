@@ -31,7 +31,9 @@ python3 -B pickle2cli.py service-get batch "$ID" --index 1
 
 `python3 -B config.py lead`가 서비스 전용 MCP 설정을 출력합니다. `pickle_ready`로 기본 계정을 확인하고 `pickle_proxy_services`에서 필드를 조회하세요. `pickle_proxy_booking` 등에서 대기 시간이 지나면 `next`를 그대로 `pickle_proxy_get`에 넘기면 됩니다. HTTP 클라이언트는 `http://127.0.0.1:8085/mcp`와 `~/.picklimation/lead.key`를 사용합니다. 리드끼리는 기본 계정의 결과를 공유합니다. 기기 조작·작업공간 접근은 소유자 전용입니다.
 
-서버는 선택 기능인 대화 기록기를 꺼도 개인 작업 원장에 요청과 답변을 저장합니다. Windows에서 기록기를 쓰려면 Bun을 PATH에 추가하고 저장소의 `omation-memory.ts`를 `$HOME\.local\bin\omation-memory.ts`로 복사하세요. `OMATION_MEMORY_WRITER`를 지정하지 않으면 서버가 시작할 때 이 폴더에서 설치된 기록기를 찾습니다. 같은 이름의 `.exe`가 있으면 먼저 사용합니다. 특정 기록기를 쓰려면 `OMATION_MEMORY_WRITER`에 절대 경로를 설정하세요. macOS와 Linux에서는 `~/.local/bin/omation-memory`를 자동으로 찾습니다. 추가 기록을 막으려면 서버 시작 전에 PowerShell에서 `$env:OMATION_MEMORY_WRITER = 'off'`, macOS나 Linux에서 `export OMATION_MEMORY_WRITER=off`를 설정하세요.
+서버는 선택 기능인 대화 기록기를 꺼도 개인 작업 원장에 요청과 답변을 저장합니다. Windows에서 기록기를 쓰려면 Bun을 PATH에 추가하고 저장소의 `omation-memory.ts`를 `$HOME\.local\bin\omation-memory.ts`로 복사하세요. 기본 기록 대상은 OMP입니다. `bun "$HOME\.local\bin\omation-memory.ts" --status`로 저장 대상을 확인하고 로컬 기록만 원하면 `--status` 대신 `--setup local`을 사용하세요.
+
+`OMATION_MEMORY_WRITER`를 지정하지 않으면 서버가 시작할 때 이 폴더에서 설치된 기록기를 찾습니다. 같은 이름의 `.exe`가 있으면 먼저 사용합니다. 특정 기록기를 쓰려면 `OMATION_MEMORY_WRITER`에 절대 경로를 설정하세요. macOS와 Linux에서는 `~/.local/bin/omation-memory`를 자동으로 찾습니다. 추가 기록을 막으려면 서버 시작 전에 PowerShell에서 `$env:OMATION_MEMORY_WRITER = 'off'`, macOS나 Linux에서 `export OMATION_MEMORY_WRITER=off`를 설정하세요.
 
 ## 1. 연결 방식과 준비 조건
 
@@ -62,7 +64,7 @@ python3 -B pickle2api.py
 ```
 
 - 기본 포트(`8085` 소유자 API, `8086` 커넥터)가 이미 사용 중이면 빈 포트를 자동으로 찾아 변경·저장할 수 있습니다.
-- 설정이 완료되면 `~/.picklimation/api-product.json`(`0600`)과 `~/.picklimation/jobs.sqlite3`(SQLite WAL)이 생성되고 서버가 시작됩니다.
+- 설정이 완료되면 `~/.picklimation/api-product.json`(Windows 개인 ACL, macOS·Linux `0600`)과 `~/.picklimation/jobs.sqlite3`(SQLite WAL)이 생성되고 서버가 시작됩니다.
 - 별도 상태 폴더가 필요하면 `--home ~/.picklimation-work` 옵션을 모든 명령에 함께 전달하세요.
 
 ---
@@ -99,7 +101,7 @@ python3 -B pickle2api.py serve
 python3 -B pickle2api.py setup --backend droid --adb-serial "$DEVICE_SERIAL"
 python3 -B pickle2api.py serve
 
-# 원격 DroidPod MCP (HTTPS + 0600 키 파일)
+# 원격 DroidPod MCP (HTTPS + 사용자 전용 폴더와 키 파일)
 python3 -B pickle2api.py setup --backend droid \
   --droidpod-url https://phone.example.com/mcp \
   --droidpod-key-file ~/.picklimation/droidpod.key
@@ -120,7 +122,7 @@ python3 -B pickle2api.py serve
 |---|---|
 | Base URL | `http://127.0.0.1:8085/v1` |
 | 모델 ID | `pickle2api` 또는 `picklimation` |
-| 인증 키 파일 | `~/.picklimation/owner.key` (`0600`) |
+| 인증 키 파일 | `~/.picklimation/owner.key` (Windows 개인 ACL, macOS·Linux `0600`) |
 | Chat Completions | `POST /v1/chat/completions` (`stream=true`, `--keyless-chat`) |
 | Responses API | `POST /v1/responses`, `GET /v1/responses/{id}`, `POST .../cancel` |
 | 준비 상태 | `GET /v1/readiness` (`python3 -B pickle2api.py status`) |
@@ -162,7 +164,7 @@ python3 -B config.py omp
 1. **결제·예약·해지·통화 자동 클릭 전면 차단 (`action_approval_required`)**
    - `device_bridge.py`와 `browser_bridge.py`가 공통 `classify_texts` 정책을 적용해 결제/예약/예매/구독 해지/통화 승인 화면이 감지되면 즉시 작업을 멈추고 사용자 확인을 요청합니다.
 2. **중복 전송 방지 (`uncertain` 홀드 + `receipt.json`)**
-   - 전송 도중 연결이 끊기거나 타임아웃되면 원자적(`0600`) 영수증과 원장 상태를 대조해 자동으로 재전송하지 않고 계정/라우트를 안전하게 보류합니다.
+   - 전송 도중 연결이 끊기거나 타임아웃되면 비공개 영수증과 원장 상태를 대조해 자동으로 재전송하지 않고 계정/라우트를 안전하게 보류합니다.
 3. **고성능 저지연 엔진**
    - **SQLite WAL + `busy_timeout=5000`**: 읽기·쓰기 경합을 최소화합니다.
    - **HTTP/1.1 Keep-Alive**: 소유자/워커 리스너 모두 연결 재사용과 안전 상태 리셋을 지원합니다.

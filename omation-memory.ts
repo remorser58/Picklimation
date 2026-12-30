@@ -1,11 +1,229 @@
 #!/usr/bin/env bun
 /** Local-only, one turn per stdin. OMP owns its own bank. Other clients search an isolated local transcript archive. */
 import {createHash} from 'node:crypto';
-import {readFileSync, writeFileSync, renameSync, existsSync, lstatSync, mkdirSync, realpathSync} from 'node:fs';
+import {closeSync, fsyncSync, openSync, readFileSync, writeFileSync, renameSync, existsSync, lstatSync,
+  mkdirSync, realpathSync, unlinkSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {Database} from 'bun:sqlite';
+import {dlopen, read} from 'bun:ffi';
 import {createInterface} from 'node:readline';
-import {dirname, isAbsolute, join, resolve} from 'node:path';
+import {dirname, isAbsolute, join, resolve, toNamespacedPath} from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+// Keep the recorder installable as a single file. The Windows checks use the same
+// owner, access-list and no-link rules for settings, client files and SQLite.
+const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+const INVALID_FILE_ATTRIBUTES = 0xffffffff;
+const FILE_ALL_ACCESS = 0x1f01ff;
+const OBJECT_AND_CONTAINER_INHERIT = 3;
+const SE_FILE_OBJECT = 1;
+const OWNER_AND_DACL_SECURITY_INFORMATION = 5;
+const ERROR_ALREADY_EXISTS = 183;
+
+function windowsSecurity() {
+  const kernel = dlopen("kernel32.dll", {
+    CreateDirectoryW: { args: ["ptr", "ptr"], returns: "i32" },
+    GetFileAttributesW: { args: ["ptr"], returns: "u32" },
+    GetLastError: { args: [], returns: "u32" },
+    LocalFree: { args: ["ptr"], returns: "ptr" },
+    MoveFileExW: { args: ["ptr", "ptr", "u32"], returns: "i32" },
+  }).symbols;
+  const security = dlopen("advapi32.dll", {
+    GetTokenInformation: { args: ["i64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+    ConvertSidToStringSidW: { args: ["ptr", "ptr"], returns: "i32" },
+    ConvertStringSecurityDescriptorToSecurityDescriptorW: {
+      args: ["ptr", "u32", "ptr", "ptr"],
+      returns: "i32",
+    },
+    GetNamedSecurityInfoW: {
+      args: ["ptr", "u32", "u32", "ptr", "ptr", "ptr", "ptr", "ptr"],
+      returns: "u32",
+    },
+    GetAce: { args: ["ptr", "u32", "ptr"], returns: "i32" },
+    EqualSid: { args: ["ptr", "ptr"], returns: "i32" },
+    IsWellKnownSid: { args: ["ptr", "u32"], returns: "i32" },
+  }).symbols;
+  const wide = (text: string) => Buffer.from(text + "\0", "utf16le");
+  const name = (path: string) => wide(toNamespacedPath(resolve(path)));
+  const failure = (_path: string, reason: string): never => {
+    throw Error('unsafe Windows memory storage (' + reason + ')');
+  };
+  // GetCurrentProcessToken() is a Windows SDK pseudo-handle. TOKEN_USER starts with a SID pointer.
+  const processToken = -4n;
+  const tokenUser = 1;
+  const length = Buffer.alloc(4);
+  security.GetTokenInformation(processToken, tokenUser, null, 0, length);
+  const token = Buffer.alloc(length.readUInt32LE());
+  if (!security.GetTokenInformation(processToken, tokenUser, token, token.length, length)) {
+    throw Error("Cannot identify the current Windows account");
+  }
+  const user = () => token.readBigUInt64LE();
+  const text = Buffer.alloc(8);
+  if (!security.ConvertSidToStringSidW(user(), text))
+    throw Error("Cannot read Windows SID");
+  let sid = "";
+  const address = text.readBigUInt64LE();
+  try {
+    for (let offset = 0; ; offset += 2) {
+      const unit = read.u16(address, offset);
+      if (!unit) break;
+      sid += String.fromCharCode(unit);
+    }
+  } finally {
+    kernel.LocalFree(address);
+  }
+
+  function attributes(path: string): number {
+    const flags = kernel.GetFileAttributesW(name(path));
+    if (flags === INVALID_FILE_ATTRIBUTES) {
+      const error = kernel.GetLastError();
+      if (error !== 2 && error !== 3) failure(path, "GetFileAttributesW " + error);
+    } else if (flags & FILE_ATTRIBUTE_REPARSE_POINT) {
+      failure(path, "reparse point");
+    }
+    return flags;
+  }
+  function rejectLinks(path: string): void {
+    let current = resolve(path);
+    for (;;) {
+      attributes(current);
+      const parent = dirname(current);
+      if (current === parent) return;
+      current = parent;
+    }
+  }
+
+  function checkAcl(path: string, isDirectory: boolean): void {
+    const owner = Buffer.alloc(8);
+    const acl = Buffer.alloc(8);
+    const descriptor = Buffer.alloc(8);
+    const error = security.GetNamedSecurityInfoW(
+      name(path),
+      SE_FILE_OBJECT,
+      OWNER_AND_DACL_SECURITY_INFORMATION,
+      owner,
+      null,
+      acl,
+      null,
+      descriptor,
+    );
+    if (error) failure(path, "GetNamedSecurityInfoW " + error);
+    try {
+      const dacl = acl.readBigUInt64LE();
+      const ownerSid = owner.readBigUInt64LE();
+      const trusted = (principal: bigint) =>
+        security.EqualSid(principal, user()) ||
+        security.IsWellKnownSid(principal, 22) ||
+        security.IsWellKnownSid(principal, 26); // SYSTEM and local administrators
+      if (!dacl || !ownerSid || !trusted(ownerSid)) failure(path, "invalid owner or missing DACL");
+      const ace = Buffer.alloc(8);
+      let fullAccess = false;
+      // ACL.AceCount is at byte 4. ACCESS_ALLOWED_ACE contains its SID after the header and mask.
+      for (let i = 0; i < read.u16(dacl, 4); i += 1) {
+        if (!security.GetAce(dacl, i, ace)) failure(path, "invalid DACL");
+        const entry = ace.readBigUInt64LE();
+        const type = read.u8(entry);
+        if (type === 1) continue; // ACCESS_DENIED_ACE
+        const principal = entry + 8n;
+        if (type !== 0 || !trusted(principal)) failure(path, "untrusted access rule");
+        const flags = read.u8(entry, 1);
+        const inheritable = (flags & 15) === OBJECT_AND_CONTAINER_INHERIT;
+        if (
+          security.EqualSid(principal, user()) &&
+          (read.u32(entry, 4) & FILE_ALL_ACCESS) === FILE_ALL_ACCESS &&
+          (!isDirectory || inheritable)
+        )
+          fullAccess = true;
+      }
+      if (!fullAccess) failure(path, "missing owner access or inheritance");
+    } finally {
+      kernel.LocalFree(descriptor.readBigUInt64LE());
+    }
+  }
+
+  function makeDirectory(path: string): void {
+    const descriptor = Buffer.alloc(8);
+    const sddl = wide("O:" + sid + "D:P(A;OICI;FA;;;" + sid + ")");
+    if (!security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, descriptor, null))
+      failure(path, "invalid security descriptor");
+    try {
+      // SECURITY_ATTRIBUTES on Win64 has a pointer aligned to eight bytes.
+      const attrs = Buffer.alloc(24);
+      attrs.writeUInt32LE(attrs.length);
+      attrs.writeBigUInt64LE(descriptor.readBigUInt64LE(), 8);
+      if (!kernel.CreateDirectoryW(name(path), attrs)) {
+        const error = kernel.GetLastError();
+        if (error !== ERROR_ALREADY_EXISTS) failure(path, "CreateDirectoryW " + error);
+      }
+    } finally {
+      kernel.LocalFree(descriptor.readBigUInt64LE());
+    }
+    attributes(path);
+    checkAcl(path, true);
+  }
+  function directory(path: string): void {
+    const dir = resolve(path);
+    rejectLinks(dir);
+    const missing: string[] = [];
+    for (
+      let current = dir;
+      attributes(current) === INVALID_FILE_ATTRIBUTES;
+      current = dirname(current)
+    ) {
+      if (current === dirname(current)) failure(path, "missing volume");
+      missing.unshift(current);
+    }
+    for (const folder of missing) makeDirectory(folder);
+    if (!missing.length) checkAcl(dir, true);
+  }
+  function file(path: string): boolean {
+    rejectLinks(path);
+    if (attributes(path) === INVALID_FILE_ATTRIBUTES) return false;
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.nlink !== 1) failure(path, "expected an unlinked regular file");
+    checkAcl(path, false);
+    return true;
+  }
+  function replace(from: string, to: string): void {
+    const MOVEFILE_REPLACE_EXISTING = 1;
+    const MOVEFILE_WRITE_THROUGH = 8;
+    if (
+      !kernel.MoveFileExW(name(from), name(to), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    )
+      failure(to, "MoveFileExW " + kernel.GetLastError());
+  }
+  return { directory, file, replace };
+}
+
+const windows = process.platform === "win32" ? windowsSecurity() : undefined;
+
+function checkParents(path: string) {
+  let dir = dirname(resolve(path));
+  while (dirname(dir) !== dir) {
+    const info = lstatSync(dir, {throwIfNoEntry:false});
+    if (info && !info.isDirectory()) throw Error('unsafe folder');
+    dir = dirname(dir);
+  }
+}
+function privateDirectory(dir: string) {
+  if (windows) return windows.directory(dir);
+  checkParents(dir);
+  mkdirSync(dir, {recursive:true, mode:0o700});
+  const info = lstatSync(dir);
+  if (!info.isDirectory() || info.uid !== process.getuid?.() || info.mode & 0o077) throw Error('unsafe folder');
+}
+function checkFile(path: string): boolean {
+  if (windows) return windows.file(path);
+  checkParents(path);
+  const info = lstatSync(path, {throwIfNoEntry:false});
+  if (!info) return false;
+  if (!info.isFile() || info.uid !== process.getuid?.() || info.nlink !== 1 || info.mode & 0o077) throw Error('unsafe file');
+  return true;
+}
+function checkDatabase(path: string) {
+  privateDirectory(dirname(path));
+  for (const suffix of ['', '-shm', '-wal', '-journal']) checkFile(path + suffix);
+}
 
 function clean(value: string) {
   return value.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]')
@@ -27,27 +245,40 @@ function targets(names: string[]) {
   return [...new Set(names)];
 }
 function selected(): string[] {
-  if (!existsSync(configPath)) return ['omp'];
+  if (!checkFile(configPath)) return ['omp'];
+  privateDirectory(base);
   const names = JSON.parse(readFileSync(configPath, 'utf8'));
   return Array.isArray(names) && !names.length ? [] : targets(names);
 }
 function save(path: string, value: unknown) {
-  mkdirSync(dirname(path), {recursive: true, mode: 0o700});
+  const dir = dirname(path);
+  privateDirectory(dir);
+  checkFile(path);
   const tmp = path + '.' + crypto.randomUUID();
-  writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', {mode: 0o600, flag:'wx'});
-  renameSync(tmp, path);
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      checkFile(tmp);
+      writeFileSync(fd, JSON.stringify(value, null, 2) + '\n', 'utf8');
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    checkFile(path);
+    if (windows) windows.replace(tmp, path);
+    else renameSync(tmp, path);
+  } catch (error) {
+    unlinkSync(tmp);
+    throw error;
+  }
+  if (!windows) {
+    const folder = openSync(dir, 'r');
+    try { fsyncSync(folder); } finally { closeSync(folder); }
+  }
 }
 function clientHome(name: string) {
   if (isolated) return join(isolated, name);
   if (name === 'omo') return process.env.OMO_AGENT_DIR || join(home,'.omo','agent');
   if (name === 'codex') return process.env.CODEX_HOME || join(home,'.codex');
   return base;
-}
-function checkFile(path: string) {
-  if (existsSync(path)) {
-    const st = lstatSync(path);
-    if (!st.isFile() || st.uid !== process.getuid?.() || st.nlink !== 1) throw Error('unsafe file');
-  }
 }
 function connect(name: string) {
   if (!selected().includes(name) || !['omo','codex'].includes(name)) throw Error('select client first');
@@ -56,6 +287,7 @@ function connect(name: string) {
   const homeKey = name === 'codex' ? 'CODEX_HOME' : 'OMO_AGENT_DIR';
   const env = Object.fromEntries(['OMATION_MEMORY_AGENT_DIR','OMATION_MEMORY_CWD',homeKey].flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
   if (name === 'codex') {
+    privateDirectory(clientHome(name));
     const flags = Object.entries(env).flatMap(([key,value]) => ['--env', key+'='+value]);
     const options = {env:{...process.env, CODEX_HOME:clientHome(name)}};
     const list = Bun.spawnSync(['codex','mcp','list','--json'], options);
@@ -69,8 +301,8 @@ function connect(name: string) {
     if (!Bun.spawnSync(['codex','mcp','add','omation-memory',...flags,'--',command,...args],options).success) throw Error('codex registration');
   } else {
     const file = join(clientHome(name),'mcp.json');
-    checkFile(file);
-    const doc = existsSync(file) ? JSON.parse(readFileSync(file,'utf8')) : {};
+    privateDirectory(dirname(file));
+    const doc = checkFile(file) ? JSON.parse(readFileSync(file,'utf8')) : {};
     const servers = doc.mcpServers ??= {};
     const entry = {type:'stdio',command,args,env};
     if (Object.hasOwn(servers,'omation-memory')) {
@@ -88,9 +320,8 @@ type Turn = {key: string, content: string, metadata: Record<string,unknown>};
 function archive(name: string, cwd: string, query: string, turn?: Turn) {
   const bank = name + '-' + digest(cwd).slice(0,24);
   const path = join(clientHome(name),'omation-memory',bank+'.sqlite');
-  if (!turn && !existsSync(path)) return {bank,results:[]};
-  mkdirSync(dirname(path), {recursive:true,mode:0o700});
-  checkFile(path);
+  if (!turn && !checkFile(path)) return {bank,results:[]};
+  checkDatabase(path);
   const db = new Database(path,turn ? {create:true} : {readonly:true});
   try {
     db.exec('PRAGMA busy_timeout=3000');
@@ -107,22 +338,27 @@ function archive(name: string, cwd: string, query: string, turn?: Turn) {
 async function ompBank(cwd:string, query:string, turn?:Turn) {
   const omp = Bun.which('omp');
   if (!omp) throw Error('omp unavailable');
-  const packages = resolve(dirname(realpathSync(omp)), '../..');
-  // Resolve the running OMP installation at runtime, including its exact bank naming rules.
+  // The binary can be a symlink or an npm/Bun launcher. Resolve the packages
+  // from its installation, never from the project whose contents we archive.
+  const bin = dirname(realpathSync(omp));
+  const packages = [resolve(bin, '../..'), resolve(bin, '../@oh-my-pi'),
+                    join(bin, 'node_modules/@oh-my-pi'), resolve(bin, '../lib/node_modules/@oh-my-pi')]
+    .find(root => existsSync(join(root, 'pi-coding-agent/src/config/settings.ts')));
+  if (!packages) throw Error('omp sources unavailable');
   const agent = join(packages, 'pi-coding-agent/src');
-  const {Settings} = await import(join(agent, 'config/settings.ts'));
-  const {loadMnemopiConfig} = await import(join(agent, 'mnemopi/config.ts'));
-  const {getAgentDir} = await import(join(packages, 'pi-utils/src/index.ts'));
-  const {Mnemopi} = await import(join(packages, 'pi-mnemopi/src/index.ts'));
-  const {BankManager} = await import(join(packages, 'pi-mnemopi/src/core/banks.ts'));
+  const load = (base:string, file:string) => import(pathToFileURL(join(base, file)).href);
+  const {Settings} = await load(agent, 'config/settings.ts');
+  const {loadMnemopiConfig} = await load(agent, 'mnemopi/config.ts');
+  const {getAgentDir} = await load(packages, 'pi-utils/src/index.ts');
+  const {Mnemopi} = await load(packages, 'pi-mnemopi/src/index.ts');
+  const {BankManager} = await load(packages, 'pi-mnemopi/src/core/banks.ts');
   const agentDir = resolve(process.env.OMATION_MEMORY_AGENT_DIR || getAgentDir());
   const settings = await Settings.loadReadOnly({cwd, agentDir});
   const config = loadMnemopiConfig(settings, agentDir);
   const bank = config.retainBank;
   const dbPath = bank === config.globalBank ? config.dbPath : new BankManager(dirname(config.dbPath)).getBankDbPath(bank);
   if (!isAbsolute(dbPath)) throw Error('absolute bank path required');
-  mkdirSync(dirname(dbPath), {recursive: true, mode: 0o700});
-  checkFile(dbPath);
+  checkDatabase(dbPath);
   const store = new Mnemopi({dbPath, bank, sessionId: bank, channelId: bank, authorType: 'agent',
     authorId: 'omation', noEmbeddings: true, llm: false, reconcile: false, proactiveLinking: false});
   try {
@@ -186,7 +422,7 @@ async function serve(name:string,cwd:string) {
   }
 }
 async function main() {
-  process.umask(0o077);
+  if (!windows) process.umask(0o077);
   const [action,...args] = process.argv.slice(2);
   if (action === '--help') return console.log(usage);
   if (action === '--setup') {

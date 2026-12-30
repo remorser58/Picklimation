@@ -15,8 +15,8 @@ import local_mcp
 import mcp_wire
 import service_proxy
 import service_results
+from ledger import MODELS
 
-MODELS = ("picklimation",)
 SHORT = "pickle"
 ROLES = ("worker", "reviewer", "researcher")
 MAX_PROMPT = 32768

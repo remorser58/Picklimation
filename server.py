@@ -113,7 +113,7 @@ HINTS = {
     "aside_tab_unavailable": "Open Aside Browser and verify the profile ID with `aside host profiles`.",
     "chrome_profile_refused": "Pass a Google Chrome profile folder name such as Default or Profile 1.",
     "invalid_cdp_port": "Pass a Chrome DevTools port between 1 and 65535.",
-    "cdp_unavailable": "Start Google Chrome/Chromium with --remote-debugging-port=9222 on 127.0.0.1.",
+    "cdp_unavailable": "Set Chrome/Chromium --remote-debugging-port to match the configured loopback --cdp-port.",
     "cdp_protocol_error": "The loopback CDP debugger returned an invalid WebSocket/protocol frame.",
     "browser_directory_refused": "Ensure the private browser state directory belongs to you and is private.",
     "browser_disconnected": "The attached browser tab closed or disconnected. Reopen or restart.",
@@ -839,8 +839,8 @@ def main():
     serve.add_argument("--cdp-port", type=int)
     serve.add_argument("--browser-url")
     serve.add_argument("--require-idle", action="store_true")
-    serve.add_argument("--port", type=int, default=int(os.getenv("PICKLIMATION_PORT", "8085")))
-    serve.add_argument("--worker-port", type=int, default=8086)
+    serve.add_argument("--port", type=int, default=os.getenv("PICKLIMATION_PORT"))
+    serve.add_argument("--worker-port", type=int, default=os.getenv("PICKLIMATION_WORKER_PORT"))
     serve.add_argument("--workspace")
     serve.add_argument("--allow-write", action="store_true")
     serve.add_argument("--allow-exec", action="store_true")
@@ -858,6 +858,8 @@ def main():
     home = Path(os.getenv("PICKLIMATION_HOME") or DEFAULT_HOME).expanduser().absolute()
     if args.command == "serve":
         targets.check_worker_host(args.public_host, args.device_transport)
+        if args.port is None or args.worker_port is None:
+            api_product.listener_ports(args, api_product.read_config(home))
     private(home)
     if args.command == "init":
         with instance(home):

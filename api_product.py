@@ -13,6 +13,7 @@ import tempfile
 import host_os
 import state_files
 import targets
+from browser_bridge import DEFAULT_CDP_PORT
 from ledger import DEFAULT_ACCOUNT, MAX_ACCOUNTS, MODELS, VERSION, is_device_transport, require, valid_account
 
 MODEL = MODELS[0]
@@ -33,7 +34,7 @@ SESSION_HELP = {
     "aside_unavailable": "Aside에 연결할 수 없습니다. Aside 앱을 실행한 뒤 다시 시작하세요.",
     "aside_profile_disconnected": "Aside에서 선택한 프로필 창을 연 뒤 다시 시작하세요.",
     "aside_tab_unavailable": "Aside 프로필 ID를 aside host profiles로 확인한 뒤 다시 시작하세요.",
-    "cdp_unavailable": "Chrome/Chromium을 --remote-debugging-port=9222로 실행한 뒤 다시 시작하세요.",
+    "cdp_unavailable": "Chrome/Chromium의 --remote-debugging-port와 설정한 --cdp-port가 같은지 확인하세요.",
     "chrome_profile_refused": "Default 또는 Profile N 형식의 Chrome 프로필 디렉터리를 지정하세요.",
     "action_approval_required": "결제·예약·연락·공유 등은 피클에서 직접 확인하세요. 자동 승인하지 않습니다.",
     "login_required": "피클에서 로그인하고 초기 설정을 마치세요.",
@@ -218,7 +219,7 @@ def aside_listing():
         return []
 
 
-def cdp_listing(ports=(9222, 9223)):
+def cdp_listing(ports=(DEFAULT_CDP_PORT, DEFAULT_CDP_PORT + 1)):
     """Discover local loopback CDP endpoints on standard debugging ports as [(port, summary)]."""
     found = []
     for port in ports:
@@ -289,6 +290,14 @@ def read_config(home):
     validate_options(value)
     session_profiles(value)
     return value
+
+
+def listener_ports(args, config):
+    """Keep foreground servers and bootstrap clients on the same configured ports."""
+    if args.port is None:
+        args.port = config.get("port", DEFAULT_PORT)
+    if args.worker_port is None:
+        args.worker_port = config.get("worker_port", DEFAULT_PORT + 1)
 
 
 def validate_options(config):
@@ -618,10 +627,10 @@ def run(argv=None):
     parser.add_argument("--app-path", help="macOS Pickle.app path (default /Applications/Pickle.app).")
     parser.add_argument("--adb-serial", help="Android ADB device serial for --backend droid.")
     parser.add_argument("--droidpod-url", help="DroidPod Remote MCP URL for --backend droid.")
-    parser.add_argument("--droidpod-key-file", help="Private 0600 key file for DroidPod MCP.")
+    parser.add_argument("--droidpod-key-file", help="Owner-only DroidPod MCP key file in a private directory.")
     parser.add_argument("--aside-profile", help="Aside Browser profile UUID for --backend aside.")
     parser.add_argument("--chrome-profile", help="Chrome profile directory (Default, Profile 1, ...) for --backend cdp.")
-    parser.add_argument("--cdp-port", type=int, help="Loopback Chrome DevTools port for --backend cdp (default 9222).")
+    parser.add_argument("--cdp-port", type=int, help=f"Loopback Chrome DevTools port for --backend cdp (default {DEFAULT_CDP_PORT}).")
     parser.add_argument("--url", help="Target https://www.pickle.com/ URL for browser modes.")
     parser.add_argument("--workspace", help="Absolute project folder for local MCP manipulation or connector workers.")
     parser.add_argument("--allow-write", action="store_true")
@@ -636,6 +645,8 @@ def run(argv=None):
     parser.add_argument("--account-cap", type=int)
     parser.add_argument("--account", help="Worker/device/browser account alias.")
     args = parser.parse_args(argsv)
+    if any(p is not None and not 1 <= p <= 65535 for p in (args.port, args.worker_port)):
+        parser.error("Choose API ports from 1 to 65535.")
     if args.command != "serve" and (args.require_idle or args.public_host or args.no_workspace):
         parser.error("--require-idle, --public-host and --no-workspace are serve options.")
     if args.no_workspace and (args.workspace or args.allow_write or args.allow_exec):
@@ -663,7 +674,9 @@ def run(argv=None):
         args.backend, args.app_path = "macos", MIRRORING_APP
     if args.command == "relay":
         from relay import run_relay
-        return run_relay(home, read_config(home), args.account or DEFAULT_ACCOUNT)
+        current = read_config(home)
+        listener_ports(args, current)
+        return run_relay(home, {**current, "worker_port": args.worker_port}, args.account or DEFAULT_ACCOUNT)
     if args.command in ("account-add", "account-remove"):
         if not args.account or not valid_account(args.account):
             parser.error("Pass --account with a valid lowercase alias.")
@@ -713,8 +726,8 @@ def run(argv=None):
                 return
         return run_server([args.command, args.account])
     current = read_config(home)
-    for key, fallback in (("port", DEFAULT_PORT), ("worker_port", DEFAULT_PORT + 1),
-                          ("chat_wait", 60), ("dispatch_cap", None), ("account_cap", None)):
+    listener_ports(args, current)
+    for key, fallback in (("chat_wait", 60), ("dispatch_cap", None), ("account_cap", None)):
         if getattr(args, key) is None:
             setattr(args, key, current.get(key, fallback))
     os.environ[MODEL.upper() + "_PORT"] = str(args.port)

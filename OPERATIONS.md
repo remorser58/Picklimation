@@ -26,7 +26,9 @@ Keep `$HOME\.picklimation` or the directory selected by `--home` on a local NTFS
 
 For USB Android, put Platform Tools on PATH or set `ANDROID_HOME` or `ANDROID_SDK_ROOT`. The Windows SDK under the current user's local application data is also detected. Aside uses the installed CLI. CDP requires a running loopback debugging endpoint. Neither mode starts a browser.
 
-The gateway keeps its private job ledger even when optional conversation recording is disabled. To opt in, put Bun on PATH and copy the bundled `omation-memory.ts` to `$HOME\.local\bin\omation-memory.ts`. When `OMATION_MEMORY_WRITER` is unset, the gateway checks that folder for an installed writer on startup, preferring `omation-memory.exe` over the TypeScript file. To select the script explicitly, set `$env:OMATION_MEMORY_WRITER = "$HOME\.local\bin\omation-memory.ts"` before starting the gateway. Use `$env:OMATION_MEMORY_WRITER = 'off'` before startup to prevent recording, including automatic discovery.
+The gateway keeps its private job ledger even when optional conversation recording is disabled. To opt in, put Bun on PATH and copy the bundled `omation-memory.ts` to `$HOME\.local\bin\omation-memory.ts`. Check the selected destinations with `bun "$HOME\.local\bin\omation-memory.ts" --status`. The default target requires OMP. To select only the local transcript archive for this writer, run `bun "$HOME\.local\bin\omation-memory.ts" --setup local`.
+
+When `OMATION_MEMORY_WRITER` is unset, the gateway checks that folder for an installed writer on startup, preferring `omation-memory.exe` over the TypeScript file. To select the script explicitly, set `$env:OMATION_MEMORY_WRITER = "$HOME\.local\bin\omation-memory.ts"` before starting the gateway. To prevent automatic recording, set `$env:OMATION_MEMORY_WRITER = 'off'` before startup.
 
 Use `$env:OMATION_MEMORY_WRITER = 'off'` for offline checks, then run `python -B -m unittest discover -s tests -v`. The optional OpenAI SDK and Bun checks need those tools installed.
 

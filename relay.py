@@ -19,7 +19,7 @@ def _answer(deadline):
     outcomes = {'/skip': 'failed', '/uncertain': 'uncertain', '/login': 'login_required', '/limit': 'quota_exhausted'}
     lines, size = [], 0
     while time.time() < deadline:
-        line = input()
+        line = input().removesuffix('\r')
         if not lines and line in outcomes:
             return {'outcome': outcomes[line]}
         if line == '/done':

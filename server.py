@@ -815,6 +815,16 @@ def profile_command(args, home):
         raise SystemExit(str(exc)) from None
 
 
+def check_workspace_path(parser, path, home):
+    root = Path(path)
+    if not root.is_absolute() or not root.is_dir() or not host_os.plain(root):
+        parser.error("Choose an existing absolute project directory without links.")
+    forbidden = (home.resolve(), Path(__file__).resolve().parent)
+    if any(root.resolve() == p or root.resolve() in p.parents or p in root.resolve().parents
+           for p in forbidden):
+        parser.error("Keep the project separate from the server source and its private storage.")
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
@@ -883,13 +893,7 @@ def main():
     if (args.exec_sockets or args.exec_network or args.exec_read or args.exec_deny) and not args.allow_exec:
         parser.error("--exec-sockets, --exec-network, --exec-read and --exec-deny require --allow-exec.")
     if args.workspace:
-        root = Path(args.workspace)
-        if not root.is_absolute() or not root.is_dir() or not host_os.plain(root):
-            parser.error("Choose an existing absolute project directory without links.")
-        forbidden = (home.resolve(), Path(__file__).resolve().parent)
-        if any(root.resolve() == p or root.resolve() in p.parents or p in root.resolve().parents
-               for p in forbidden):
-            parser.error("Keep the project separate from the server source and its private storage.")
+        check_workspace_path(parser, args.workspace, home)
     if args.public_host and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]", args.public_host):
         parser.error("Pass the exact DNS name, without a scheme or port.")
 

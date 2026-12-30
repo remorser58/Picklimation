@@ -762,8 +762,12 @@ def run(argv=None):
         config["account_cap"] = args.account_cap
     targets.select_default(config, args)
     if args.workspace is not None:
-        if not Path(args.workspace).is_absolute() or not Path(args.workspace).is_dir() or not host_os.plain(args.workspace):
-            parser.error("Choose an existing absolute workspace directory without links.")
+        server.check_workspace_path(parser, args.workspace, home)
+        if args.command == "setup" or guided:
+            try:
+                server.Workspace(args.workspace)
+            except ValueError as exc:
+                parser.error(server.workspace.REASONS.get(str(exc), str(exc)))
         if current.get("workspace") != args.workspace:
             config.pop("allow_write", None)
             config.pop("allow_exec", None)

@@ -23,6 +23,8 @@ In a second terminal, run `python -B pickle2api.py relay` to handle one turn man
 
 Use `python` for the `python3` commands below. The optional `python -B pickle2cli.py install-cli --json` command creates `pickle.cmd`. Add its directory to PATH or use the script directly. Generate the owner or lead MCP configuration with `python -B config.py omp` or `python -B config.py lead`.
 
+On Windows, `cmd.exe` can expand `%TEMP%` and similar text in a `.cmd` argument, even from PowerShell. To keep the text literal, run `python -B pickle2cli.py ask 'Explain %TEMP%'` from the repository in PowerShell. For arbitrary input, pipe UTF-8 text to `python -B pickle2cli.py ask -`.
+
 Android, Aside, CDP and connector modes support Windows. Pickle.app, iPhone Mirroring and workspace command execution require macOS. Use a local NTFS folder for state. The gateway creates private Windows access lists and refuses links, junctions and shared state. See [Operations](OPERATIONS.md) for setup details.
 
 ## Pickle service proxy

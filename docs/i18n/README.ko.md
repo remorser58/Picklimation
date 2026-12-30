@@ -31,7 +31,7 @@ python3 -B pickle2cli.py service-get batch "$ID" --index 1
 
 `python3 -B config.py lead`가 서비스 전용 MCP 설정을 출력합니다. `pickle_ready`로 기본 계정을 확인하고 `pickle_proxy_services`에서 필드를 조회하세요. `pickle_proxy_booking` 등에서 대기 시간이 지나면 `next`를 그대로 `pickle_proxy_get`에 넘기면 됩니다. HTTP 클라이언트는 `http://127.0.0.1:8085/mcp`와 `~/.picklimation/lead.key`를 사용합니다. 리드끼리는 기본 계정의 결과를 공유합니다. 기기 조작·작업공간 접근은 소유자 전용입니다.
 
-서버의 개인 작업 원장에 요청과 답변이 저장됩니다. 선택 기능인 Bun 기록기 `omation-memory.ts`를 쓰려면 실행 파일의 절대 경로를 `OMATION_MEMORY_WRITER`로 지정하세요. 기존 `~/.local/bin/omation-memory`가 있으면 자동 사용합니다. 민감한 기록을 외부 메모리에 남기지 않으려면 서버 시작 전에 `export OMATION_MEMORY_WRITER=off`를 설정하세요.
+서버는 선택 기능인 대화 기록기를 꺼도 개인 작업 원장에 요청과 답변을 저장합니다. Windows에서 기록기를 쓰려면 Bun을 PATH에 추가하고 저장소의 `omation-memory.ts`를 `$HOME\.local\bin\omation-memory.ts`로 복사하세요. `OMATION_MEMORY_WRITER`를 지정하지 않으면 서버가 시작할 때 이 폴더에서 설치된 기록기를 찾습니다. 같은 이름의 `.exe`가 있으면 먼저 사용합니다. 특정 기록기를 쓰려면 `OMATION_MEMORY_WRITER`에 절대 경로를 설정하세요. macOS와 Linux에서는 `~/.local/bin/omation-memory`를 자동으로 찾습니다. 추가 기록을 막으려면 서버 시작 전에 PowerShell에서 `$env:OMATION_MEMORY_WRITER = 'off'`, macOS나 Linux에서 `export OMATION_MEMORY_WRITER=off`를 설정하세요.
 
 ## 1. 연결 방식과 준비 조건
 

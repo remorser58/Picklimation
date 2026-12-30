@@ -29,7 +29,8 @@ import winreg
 __all__ = [
     "DETACH", "Lock", "NotPrivate", "OWN_SESSION", "O_DIRECTORY", "O_NOCTTY", "O_NOFOLLOW", "O_NONBLOCK", "Tree",
     "changeable", "check_private", "command", "copy_access", "create_private", "environment", "exclusive_port",
-    "find_aside", "find_chromium", "folder_lock", "launcher", "link", "locked", "mkdir", "on_stop", "open", "plain",
+    "find_aside", "find_chromium", "folder_lock", "launcher", "link", "locked", "memory_writer", "mkdir", "on_stop", "open",
+    "plain",
     "private_directory", "project_root", "read_private", "readable", "rename_new", "replace", "replace_file",
     "rmdir", "scandir", "stat", "sync_folder", "top", "unlink", "usable_name", "utf8_streams", "wait_for_stop",
     "which", "write_pipe",
@@ -852,6 +853,34 @@ def which(name, path=None):
             if os.path.isfile(os.path.join(folder, name + ending)):
                 return os.path.join(folder, name + ending)
     return None
+
+
+def memory_writer(override):
+    """Command for the optional conversation recorder. Windows does not use a script's shebang."""
+    if override == "off":
+        return None
+    if override is None:
+        folder = Path.home() / ".local" / "bin"
+        suffixes = (".exe", ".ts", ".js", ".py", ".cmd", ".bat")
+        override = next((str(folder / ("omation-memory" + suffix)) for suffix in suffixes
+                         if (folder / ("omation-memory" + suffix)).is_file()), None)
+        if override is None:
+            return None
+    if not os.path.isabs(override) or not os.path.splitdrive(override)[0]:
+        raise ValueError("set OMATION_MEMORY_WRITER to an absolute path or off.")
+    suffix = Path(override).suffix.lower()
+    if suffix == ".py":
+        return [sys.executable, override]
+    if suffix in (".ts", ".js"):
+        bun = which("bun.exe") or which("bun.exe", path=Path.home() / ".bun" / "bin")
+        if not bun:
+            raise ValueError("install Bun to run the configured memory writer.")
+        return [bun, override]
+    if suffix in (".bat", ".cmd") and re.search(r"%[^%]+%", override):
+        raise ValueError("use a writer path without a %NAME% variable, or use the .ts file directly.")
+    if suffix not in (".exe", ".bat", ".cmd"):
+        raise ValueError("choose an .exe, .ts, .js, .py, .cmd or .bat memory writer.")
+    return [override]
 
 
 def find_aside():

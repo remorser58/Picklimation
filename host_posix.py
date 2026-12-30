@@ -19,7 +19,8 @@ import time
 __all__ = [
     "DETACH", "Lock", "NotPrivate", "OWN_SESSION", "O_DIRECTORY", "O_NOCTTY", "O_NOFOLLOW", "O_NONBLOCK", "Tree",
     "changeable", "check_private", "command", "copy_access", "create_private", "environment", "exclusive_port",
-    "find_aside", "find_chromium", "folder_lock", "launcher", "link", "locked", "mkdir", "on_stop", "open", "plain",
+    "find_aside", "find_chromium", "folder_lock", "launcher", "link", "locked", "memory_writer", "mkdir", "on_stop", "open",
+    "plain",
     "private_directory", "project_root", "read_private", "readable", "rename_new", "replace", "replace_file",
     "rmdir", "scandir", "stat", "sync_folder", "top", "unlink", "usable_name", "utf8_streams", "wait_for_stop",
     "which", "write_pipe",
@@ -332,6 +333,16 @@ def which(name, path=None):
 def _executable(candidates):
     return next((str(Path(path).absolute()) for path in candidates
                  if path and os.path.isfile(path) and os.access(path, os.X_OK)), None)
+
+
+def memory_writer(override):
+    """Command for the optional conversation recorder. Look only in the owner's installation folder."""
+    if override == "off":
+        return None
+    if override is not None and not os.path.isabs(override):
+        raise ValueError("set OMATION_MEMORY_WRITER to an absolute path or off.")
+    path = override or which("omation-memory", path=Path.home() / ".local" / "bin")
+    return [path] if path else None
 
 
 def find_aside():

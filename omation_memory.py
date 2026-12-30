@@ -1,7 +1,6 @@
 """Shared 2api completion outbox. Never hold a job transaction while calling OMP."""
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import subprocess
@@ -15,12 +14,10 @@ class ConversationMemory:
         self.owner = owner
         self.bot = bot
         override = os.environ.get('OMATION_MEMORY_WRITER')
-        installed = Path.home() / '.local' / 'bin'
-        self.writer = override if override is not None else host_os.which('omation-memory', path=installed)
-        if self.writer == 'off':
-            self.writer = None
-        if self.writer and not os.path.isabs(self.writer):
-            print('mneMopi disabled: set OMATION_MEMORY_WRITER to an absolute path or off.', file=sys.stderr)
+        try:
+            self.writer = host_os.memory_writer(override)
+        except ValueError as exc:
+            print(f'mneMopi disabled: {exc}', file=sys.stderr)
             self.writer = None
         self.cwd = os.path.abspath(os.environ.get('OMATION_MEMORY_CWD') or
                                    getattr(getattr(owner, 'workspace', None), 'root', None) or os.getcwd())
@@ -64,7 +61,7 @@ class ConversationMemory:
                     secret = host_os.read_private(key, 512)[0].strip()
                     if len(secret) >= 24:
                         wire = wire.replace(secret, b'[REDACTED]')
-                subprocess.run([self.writer], input=wire, timeout=10, check=True,
+                subprocess.run(self.writer, input=wire, timeout=10, check=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 with self.owner.tx() as db:
                     db.execute('DELETE FROM omation_turns WHERE job=?', (uid,))

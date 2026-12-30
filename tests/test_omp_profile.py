@@ -87,7 +87,7 @@ class Base(unittest.TestCase):
         search = self.agents / "insane-search"
         skill(search, "insane-search", ">\n  Reach blocked sites\n  by every method.",
               files={"references/fallback.md": "line\n" * 10000, "references/data.bin": "x",
-                     "secrets.md": "s", ".hidden.md": "h", "references/nul.md": "a\x00b\n",
+                     "secrets.md": "s", ".hidden.md": "h", "references/binary-content.md": "a\x00b\n",
                      "notes.credentials/x.md": "c", "참고/메모.md": "메모\n",
                      "resources/template.html": "<html></html>\n"})
         os.symlink(".hidden.md", search / "link.md")
@@ -248,7 +248,7 @@ class ProfileTests(Base):
                      "references/data.bin", "/etc/hosts.md", "references//x.md", ""):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "skill_path_denied"):
                 built.read("insane-search", path)
-        for path in ("references/latin1.md", "references/nul.md"):
+        for path in ("references/latin1.md", "references/binary-content.md"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "skill_not_text"):
                 built.read("insane-search", path)
         for name, path in (("nope", "SKILL.md"), ("insane-search", "references/missing.md"),

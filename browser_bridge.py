@@ -309,8 +309,6 @@ class _AsideSession:
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
-                    text=True,
-                    encoding="utf-8",
                     **host_os.OWN_SESSION,
                 )
             except OSError:
@@ -325,7 +323,7 @@ class _AsideSession:
             if not isinstance(init, dict):
                 self.close()
                 raise BrowserError("aside_unavailable")
-            self._notify_locked("notifications/initialized")
+            self._send(proc, {"method": "notifications/initialized"}, time.monotonic() + 15)
             mark = f"2api:{uuid.uuid4()}:"
             opened = self._repl_locked(
                 f"const twoapiTab = await openTab({json.dumps(self.url)}); "
@@ -341,11 +339,15 @@ class _AsideSession:
                 raise BrowserError("aside_tab_unavailable")
             self._opened = True
 
-    def _notify_locked(self, method):
+    @staticmethod
+    def _send(proc, message, deadline):
+        data = (json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode("utf-8")
         try:
-            self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
-            self._proc.stdin.flush()
-        except OSError:
+            if not host_os.write_pipe(proc.stdin, data, lambda: time.monotonic() >= deadline):
+                # The request may have been partially written. The pipe cannot be reused.
+                proc.kill()
+                raise BrowserError("browser_timeout")
+        except (OSError, ValueError):
             raise BrowserError("aside_unavailable") from None
 
     def _rpc_locked(self, method, params, timeout=15):
@@ -353,12 +355,8 @@ class _AsideSession:
             raise BrowserError("aside_unavailable")
         self._seq += 1
         rid = self._seq
-        try:
-            self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
-            self._proc.stdin.flush()
-        except OSError:
-            raise BrowserError("aside_unavailable") from None
         deadline = time.monotonic() + timeout
+        self._send(self._proc, {"id": rid, "method": method, "params": params}, deadline)
         while time.monotonic() < deadline:
             while b"\n" not in self._buffer:
                 left = deadline - time.monotonic()
@@ -440,20 +438,19 @@ class _AsideSession:
         if proc is None:
             return
         if proc.poll() is None and opened and proc.stdin:
-            with suppress(Exception):
-                proc.stdin.write(json.dumps({
-                    "jsonrpc": "2.0", "id": "2api-close", "method": "tools/call",
+            with suppress(BrowserError, OSError):
+                self._send(proc, {
+                    "id": "2api-close", "method": "tools/call",
                     "params": {"name": "repl", "arguments": {
                         "code": 'if (typeof twoapiTab !== "undefined") await closeTab(twoapiTab);',
                         "agent": "other", "title": self.title,
                     }},
-                }) + "\n")
-                proc.stdin.flush()
+                }, time.monotonic() + 2)
                 proc.stdin.close()
         with suppress(OSError, subprocess.TimeoutExpired):
             proc.wait(timeout=2)
         if proc.poll() is None:
-            with suppress(OSError):
+            with suppress(OSError, subprocess.TimeoutExpired):
                 proc.terminate()
                 proc.wait(timeout=2)
         if proc.poll() is None:

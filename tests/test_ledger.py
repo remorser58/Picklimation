@@ -1,4 +1,5 @@
 """SQLite WAL, long-poll reserve wakeup and aside/cdp device recovery tests."""
+from contextlib import closing
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -22,7 +23,7 @@ class LedgerParityTests(unittest.TestCase):
     def test_wal_enabled_and_version_0_3_0(self):
         self.assertEqual(VERSION, "0.3.0")
         db = Ledger(self.store, create=True)
-        with sqlite3.connect(self.store) as raw:
+        with closing(sqlite3.connect(self.store)) as raw:
             mode = raw.execute("PRAGMA journal_mode").fetchone()[0]
         self.assertEqual(mode.lower(), "wal")
         self.assertIsNotNone(db.quota())

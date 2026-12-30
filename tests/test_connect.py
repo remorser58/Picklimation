@@ -40,5 +40,5 @@ class ConnectTests(unittest.TestCase):
         stored = server.keys(self.state)
         for s in stored.values():
             self.assertNotIn(s, out1 + out2)
-        spec = json.loads((self.state / "connector.openapi.json").read_text())
+        spec = json.loads((self.state / "connector.openapi.json").read_text(encoding="utf-8"))
         self.assertEqual(spec["servers"], [{"url": "https://pickle.example.org"}])

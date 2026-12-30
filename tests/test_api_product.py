@@ -56,7 +56,7 @@ class ProductTests(unittest.TestCase):
         port, worker = ports()
         init = self.command("setup", "--backend", "connector", "--port", str(port), "--worker-port", str(worker))
         self.assertEqual(init.returncode, 0, init.stderr)
-        key = (self.home / "owner.key").read_text().strip()
+        key = (self.home / "owner.key").read_text(encoding="utf-8").strip()
         group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
         proc = subprocess.Popen([sys.executable, "-B", str(ENTRY), "serve"], cwd=ROOT, env=self.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", **group)

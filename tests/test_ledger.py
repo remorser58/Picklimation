@@ -21,7 +21,7 @@ class LedgerParityTests(unittest.TestCase):
         self.store = self.home / "jobs.sqlite3"
 
     def test_wal_enabled_and_version_0_3_0(self):
-        self.assertEqual(VERSION, "0.3.0")
+        self.assertEqual(VERSION, "0.3.1")
         db = Ledger(self.store, create=True)
         with closing(sqlite3.connect(self.store)) as raw:
             mode = raw.execute("PRAGMA journal_mode").fetchone()[0]

@@ -860,15 +860,11 @@ def main():
         targets.check_worker_host(args.public_host, args.device_transport)
         if args.port is None or args.worker_port is None:
             api_product.listener_ports(args, api_product.read_config(home))
-    private(home)
     if args.command == "init":
-        with instance(home):
-            path = home / "jobs.sqlite3"
-            first = not path.exists() and not any(home.glob("*.key"))
-            Ledger(path, create=first)
-            keys(home, True)
+        api_product.initialize(home)
         print("Private keys and job ledger ready in", home)
         return
+    private(home)
     if args.command in ("account-add", "account-remove"):
         remove = args.command == "account-remove"
         path = account_key(home, args.account, remove)

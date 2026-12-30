@@ -79,10 +79,14 @@ def read_fragment(path):
         raise SystemExit(str(exc)) from None
 
 
-# Generated v0.2.0 connectors, normalized to exclude the user's host.
+# Fingerprints of shipped plain and profiled connectors, with the owner's host normalized.
 EARLIER = frozenset({
+    "fe70ae9e0ff9174ba24ca8522f0777a482b14f0b9ef2cf18af5064b1716e54ca",
+    "95cb3dbaf119125cd454d297f92b443de2c85a1813b6535f87aca75c5deeb9d6",
     "77000a5388dea7c05e78578e21d781ad453c8911def54279113ac8d6c1096d93",
     "0ffe952caf353720f2424fca0862c8b1eaebec228ce0b1797c19e550e1b05258",
+    "2b8776b3cc696802d9423ac9e8ae21a43ece4fbbab1757e0bca058c187888878",
+    "e2483ca062c077d1a808319c82c07997c2e69e977d721196a192899fbd00625f",
 })
 
 

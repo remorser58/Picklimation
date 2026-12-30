@@ -55,7 +55,7 @@ def cli():
     p.add_argument("--browser-url")
     a = p.parse_args()
     a.home = Path(os.getenv(ENV + "_HOME") or server.DEFAULT_HOME).expanduser().absolute()
-    if a.port is None or a.worker_port is None:
+    if a.port is None or (a.worker_port is None and not a.check):
         api_product.listener_ports(a, api_product.read_config(a.home))
     if a.open and (a.check or a.prepare):
         p.error("--open은 서버를 시작할 때만 사용하세요.")

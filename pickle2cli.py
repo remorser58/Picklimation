@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import os
+import re
 import sys
 import time
 import uuid
@@ -242,6 +243,9 @@ def _install_cli(args: dict, out_stream: object) -> int:
             print(f"Removed {shim}" if existed else f"Not installed: {shim}", file=out_stream)  # type: ignore[arg-type]
         return EXIT_OK
 
+    if shim.suffix == ".cmd" and re.search(r"%[^%]+%", str(bin_dir)):
+        raise CliUsageError("PowerShell expands %NAME% in the launcher path before running it. "
+                            "Choose another directory with --bin-dir.")
     if not existed:
         bin_dir.mkdir(parents=True, exist_ok=True)
         with shim.open("xb") as target:

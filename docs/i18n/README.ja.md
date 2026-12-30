@@ -2,7 +2,7 @@
 
 [English](../../README.md) · [한국어](README.ko.md) · **日本語** | [简体中文](README.zh-CN.md)
 
-**Picklimation (Pickle2api)** は [Pickle (`pickle.com`, `com.pickle.client`)](https://www.pickle.com/) を Python 3.10+ 標準ライブラリのみでローカル OpenAI 互換 HTTP/1.1 API およびローカル・リモート MCP サーバーとして公開するゲートウェイです。 [pickle2cli.py](../skills/pickle-cli/SKILL.md) で、端末から質問やファイルを送信できます。
+**Picklimation (Pickle2api)** は [Pickle (`pickle.com`, `com.pickle.client`)](https://www.pickle.com/) を Python 3.10+ 標準ライブラリのみでローカル OpenAI 互換 HTTP/1.1 API およびローカル・リモート MCP サーバーとして公開するゲートウェイです。 [pickle2cli.py](../skills/pickle-cli/SKILL.md) で、端末から質問やファイルを送信できます。 Windows では PowerShell で `python3` の代わりに `python` を使います。[Windows の設定手順](../../README.md#windows-quick-start)を参照してください。Pickle.app、iPhone ミラーリング、ワークスペースのコマンド実行は macOS 専用です。
 
 ## 主な機能
 - **macOS アプリ制御 (`--backend macos`)**: Accessibility (JXA stdin パイプ) により `Pickle.app` を安全に操作します。

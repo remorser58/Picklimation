@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 
+import host_os
 from ledger import Ledger, VERSION, is_device_transport
 
 
@@ -14,7 +15,8 @@ class LedgerParityTests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        self.home = Path(td.name).resolve()
+        self.home = Path(td.name).resolve() / "state"
+        host_os.private_directory(self.home)
         self.store = self.home / "jobs.sqlite3"
 
     def test_wal_enabled_and_version_0_3_0(self):

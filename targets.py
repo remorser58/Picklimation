@@ -1,5 +1,6 @@
 """Resolve each account to one physical target before saving or serving."""
 from argparse import Namespace
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -66,6 +67,8 @@ def _device(kind: str, name: str, entry: dict) -> DeviceTarget:
         if field in entry and (not isinstance(entry[field], str) or not entry[field].strip()):
             raise SystemExit(f"[{name}] {field} 설정을 확인하세요.")
     if kind == "macos":
+        if sys.platform != "darwin":
+            raise SystemExit("The macOS backend requires a Mac with Accessibility and osascript.")
         path = entry.get("app_path", DEFAULT_MACOS_APP)
         if name != DEFAULT_ACCOUNT and "app_path" not in entry:
             raise SystemExit(f"[{name}] --app-path에 별도 제어 대상을 지정하세요.")

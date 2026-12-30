@@ -14,6 +14,7 @@ import time
 import unittest
 from unittest import mock
 
+import host_os
 import browser_bridge as bb
 from browser_bridge import BrowserBridge, BrowserError, BrowserTarget, provider_url
 from browser_queue import BrowserRunner, binding
@@ -25,9 +26,9 @@ UUID1 = "00000000-0000-4000-8000-000000000001"
 
 class FakeAsideMixin:
     def _make_fake_aside(self, script_dir: Path, state_file: Path, log_file: Path) -> str:
-        aside_bin = script_dir / "aside"
-        aside_bin.write_text(
-            f"""#!{sys.executable}
+        script = script_dir / "aside.py"
+        script.write_text(
+            f"""
 import json, sys
 from pathlib import Path
 
@@ -86,6 +87,9 @@ if sys.argv[1:4] == ["mcp", "--profile", {UUID1!r}]:
 """,
             encoding="utf-8",
         )
+        name, launch = host_os.launcher("aside", sys.executable, str(script))
+        aside_bin = script_dir / name
+        aside_bin.write_bytes(launch)
         os.chmod(aside_bin, 0o755)
         return str(aside_bin)
 

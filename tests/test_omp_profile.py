@@ -13,6 +13,8 @@ import threading
 import unittest
 from unittest import mock
 
+import host_os
+from tests import host_support
 import config
 import connect
 import omp_profile
@@ -25,8 +27,8 @@ from workspace import Workspace, confinement
 
 ROOT = Path(__file__).resolve().parent.parent
 ENV = MODELS[0].upper() + "_HOME"
-BUN = shutil.which("bun") or os.path.expanduser("~/.bun/bin/bun")
-HAS_BUN = os.path.isfile(BUN) and os.access(BUN, os.X_OK)
+BUN = host_os.which("bun") or host_os.which("bun", path=Path.home() / ".bun" / "bin")
+HAS_BUN = BUN is not None
 PRESETS = """export function renderPreset(model: { id: string }, options: { surface: string; toolNames: string[]; subagent?: boolean }) {
   if (model.id !== "known-model") return undefined;
   return { name: "known", prompt: `PRESET ${options.surface} ${options.toolNames.join(",")} ${options.subagent}` };
@@ -54,7 +56,7 @@ RENDERED = {"name": "known", "prompt": "PRESET", "opening": "You are a subagent.
 
 def put(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def skill(folder, name, description, hidden=False, files=None):
@@ -70,7 +72,7 @@ class Base(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.temp = Path(tmp.name).resolve()
         self.home = self.temp / "home"
-        self.home.mkdir(mode=0o700)
+        host_os.private_directory(self.home)
         self.kit = self.temp / "omp-ulw"
         put(self.kit / "index.ts", INDEX)
         put(self.kit / "src/request/presets.ts", PRESETS)
@@ -89,12 +91,12 @@ class Base(unittest.TestCase):
                      "notes.credentials/x.md": "c", "참고/메모.md": "메모\n",
                      "resources/template.html": "<html></html>\n"})
         os.symlink(".hidden.md", search / "link.md")
-        os.symlink("references", search / "refs")
+        os.symlink("references", search / "refs", target_is_directory=True)
         put(search / "notes (credentials).md", "c")
         put(search / "नमस्ते.md", "namaste\n")
         # A skill installed elsewhere and linked into a root is not a folder the owner chose.
         skill(self.temp / "elsewhere" / "linked", "linked", "Linked from outside.")
-        os.symlink(self.temp / "elsewhere" / "linked", self.agents / "linked")
+        host_support.link_folder(self.agents / "linked", self.temp / "elsewhere" / "linked")
         skill(self.agents / "binary", "binary", "Has a NUL.")
         put(self.agents / "binary" / "SKILL.md", "---\nname: binary\n---\n\x00\n")
         (search / "references/latin1.md").write_bytes(b"caf\xe9\n")
@@ -129,7 +131,7 @@ class ProfileTests(Base):
 
     def test_relative_root_preserves_the_owners_home_alias(self):
         alias = self.home / "my-skills"
-        alias.symlink_to(self.agents, target_is_directory=True)
+        host_support.link_folder(alias, self.agents)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.home)
         with mock.patch.object(omp_profile, "render", return_value=RENDERED):
@@ -177,7 +179,7 @@ class ProfileTests(Base):
     def test_the_profile_is_stored_privately_and_a_changed_one_is_refused(self):
         built = self.built()
         path = self.home / omp_profile.FILE
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        host_support.assert_private(self, path)
         text = omp_profile.load(str(self.home)).text
         self.assertEqual(text, built.text)
         self.assertTrue(text.startswith("<omp-model-preset>\nYou are a subagent.\n\nPRESET\n\n"
@@ -189,25 +191,31 @@ class ProfileTests(Base):
                       "- agents/refactor: Agents refactor.\n</skills>", text)
         self.assertEqual((built.summary()["skills"], built.summary()["decisions"]),
                          (2, ["review-work/references/change-risk.md", "programming/references/pre-edit.md"]))
-        original = path.read_text()
+        original = path.read_text(encoding="utf-8")
 
         def stored(value, mode=0o600):
-            path.write_text(value)
+            path.write_text(value, encoding="utf-8")
             path.chmod(mode)
         # The digest covers every field: a granted folder cannot be swapped by editing the file.
         for change in (original.replace("PRESET", "PRESET!", 1),
-                       original.replace(str(self.agents / "refactor"), str(self.temp), 1)):
+                       original.replace(json.dumps(str(self.agents / "refactor"), ensure_ascii=False),
+                                        json.dumps(str(self.temp), ensure_ascii=False), 1)):
             stored(change)
             with self.assertRaisesRegex(ProfileError, "changed"):
                 omp_profile.load(str(self.home))
         stored(original.replace('"roots"', '"routes"', 1))
         with self.assertRaisesRegex(ProfileError, "changed"):
             omp_profile.load(str(self.home))
-        for mode in (0o644, 0o700):
-            stored(original, mode)
+        stored(original)
+        host_support.expose(path)
+        with self.assertRaisesRegex(ProfileError, "private"):
+            omp_profile.load(str(self.home))
+        host_support.close_off(path)
+        if os.name != "nt":
+            stored(original, 0o700)
             with self.assertRaisesRegex(ProfileError, "private"):
                 omp_profile.load(str(self.home))
-        stored(original)
+            stored(original)
         # A folder replaced under the same name is not the folder that was built.
         os.rename(self.agents / "refactor", self.temp / "moved")
         shutil.copytree(self.temp / "moved", self.agents / "refactor")
@@ -262,7 +270,7 @@ class ProfileTests(Base):
             omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots * 2)
         # An owner's path through a link and up again means where the link leads, then up.
         (self.temp / "away" / "deep").mkdir(parents=True)
-        os.symlink(self.temp / "away" / "deep", self.temp / "hop")
+        host_support.link_folder(self.temp / "hop", self.temp / "away" / "deep")
         with mock.patch.object(omp_profile, "render", return_value=RENDERED), \
                 self.assertRaisesRegex(ProfileError, "is not a folder"):
             omp_profile.build(str(self.home), str(self.kit), "known-model",
@@ -518,10 +526,10 @@ class ServedTests(Base):
 
 class CommandTests(Base):
     def run_cli(self, script, *args):
-        env = {"HOME": str(self.temp), ENV: str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-               "LC_ALL": "C.UTF-8"}
+        env = {**host_os.environment(("PATH", "OMATION_MEMORY_WRITER")), "HOME": str(self.temp),
+               "USERPROFILE": str(self.temp), ENV: str(self.home), "LC_ALL": "C.UTF-8"}
         return subprocess.run([sys.executable, "-B", str(ROOT / script), *args], cwd=self.temp, env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                              stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=20)
 
     def test_the_owner_builds_reads_and_connects_with_the_profile(self):
         missing = self.run_cli("server.py", "omp-profile", "show")
@@ -593,7 +601,7 @@ class CommandTests(Base):
         earlier = json.loads(json.dumps(current))
         earlier["info"]["version"], earlier["info"]["description"] = "0.2.0", "An earlier guide."
         earlier["servers"][0]["url"] = "https://saved.example.org"
-        path = self.temp / "connector.openapi.json"
+        path = self.home / "connector.openapi.json"
         for spec, known, outcome in ((earlier, True, "replaced"), (earlier, False, "kept"),
                                      ({**earlier, "openapi": True}, True, "kept")):
             path.write_text(json.dumps(spec))

@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import host_os
 from device_queue import DeviceRunner
 from ledger import DEFAULT_ACCOUNT, Ledger
 
@@ -33,7 +34,8 @@ class DeviceQueueTests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        self.home = Path(td.name).resolve()
+        self.home = Path(td.name).resolve() / "state"
+        host_os.private_directory(self.home)
         self.db_path = self.home / "jobs.sqlite3"
         self.bridge = FakeDeviceBridge()
         self.db = Ledger(self.db_path, create=True, device_binding=self.bridge.binding)

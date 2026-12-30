@@ -2,7 +2,7 @@
 
 [English](../../README.md) · **한국어** | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-**핔동화(Picklimation)**는 [피클(Pickle)](https://www.pickle.com/)을 로컬 OpenAI 호환 API와 MCP 서버로 연결합니다. [pickle2cli.py](../skills/pickle-cli/SKILL.md)로 터미널에서 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. macOS와 Linux에서 Python 3.10 이상으로 실행하며 외부 Python 패키지가 필요 없습니다.
+**핔동화(Picklimation)**는 [피클(Pickle)](https://www.pickle.com/)을 로컬 OpenAI 호환 API와 MCP 서버로 연결합니다. [pickle2cli.py](../skills/pickle-cli/SKILL.md)로 터미널에서 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. Windows, macOS, Linux에서 Python 3.10 이상으로 실행하며 외부 Python 패키지가 필요 없습니다. Windows PowerShell에서는 `python3` 대신 `python`을 사용하세요. [Windows 설치 안내](../../README.md#windows-quick-start)를 참고하세요. Windows에서는 아래의 0600 파일 권한 대신 비공개 접근 제어 목록을 사용합니다. 앱 제어, iPhone 미러링과 작업 폴더 명령 실행은 macOS 전용입니다.
 
 이 프로젝트는 [MIT 라이선스](../../LICENSE)로 배포됩니다. 관련 형제 저장소:
 - [Bot Hub (`bothub`)](https://github.com/remorser58/bothub): 여러 2API 제공자와 봇을 하나의 로컬 작업 큐 및 공유 스레드로 통합하는 오케스트레이터

@@ -15,7 +15,7 @@ class ResponsesAPITests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        self.home = Path(td.name).resolve()
+        self.home = Path(td.name).resolve() / "state"
         self.auth = keys(self.home, True)
         self.db = Ledger(self.home / "jobs.sqlite3", create=True)
         self.srv = Endpoint(0, self.db, {"owner": self.auth["owner"]}, True,

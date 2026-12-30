@@ -8,11 +8,11 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import sys
-import tempfile
 import webbrowser
 
+import host_os
+import state_files
 import client
 import config
 import omp_profile
@@ -69,11 +69,11 @@ def cli():
     return a
 
 
-def verify_file(path):
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or info.st_nlink != 1):
-        raise SystemExit("본인 전용 일반 파일만 사용하세요. 링크는 허용하지 않습니다.")
+def read_fragment(path):
+    try:
+        return host_os.read_private(path, 131072)[0]
+    except host_os.NotPrivate as exc:
+        raise SystemExit(str(exc)) from None
 
 
 # Generated v0.2.0 connectors, normalized to exclude the user's host.
@@ -92,11 +92,8 @@ def canonical(spec, host=None):
 def fragment_update(path, data, *, preserve=False, alternates=()):
     if not os.path.lexists(path):
         return True, None
-    verify_file(path)
     try:
-        if path.stat().st_size > 131072:
-            raise ValueError
-        raw = path.read_bytes()
+        raw = read_fragment(path)
         old = client.decode(raw)
         forms = [data]
         if path.name != "omp.json":
@@ -130,21 +127,12 @@ def fragment_update(path, data, *, preserve=False, alternates=()):
 
 
 def publish(path, data, previous):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
-        try:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-            if previous is None:
-                os.link(f.name, path)
-            else:
-                verify_file(path)
-                if path.read_bytes() != previous:
-                    raise SystemExit("설정이 변경되어 덮어쓰지 않았습니다.")
-                os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+    def unchanged():
+        if read_fragment(path) != previous:
+            raise SystemExit("설정이 변경되어 덮어쓰지 않았습니다.")
+
+    encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    state_files.publish(path, encoded, create=previous is None, verify=unchanged if previous is not None else None)
 
 
 def prepare(home, host, profiled=False):
@@ -180,8 +168,7 @@ def prepare(home, host, profiled=False):
                 if old["mcpServers"][MODEL]["args"] != omp[1]["mcpServers"][MODEL]["args"]:
                     backup = home / ("omp.json." + hashlib.sha256(old_omp).hexdigest()[:16] + ".bak")
                     if os.path.lexists(backup):
-                        verify_file(backup)
-                        if backup.read_bytes() != old_omp:
+                        if read_fragment(backup) != old_omp:
                             raise SystemExit("기존 OMP 백업을 확인하세요. 설정은 변경하지 않았습니다.")
                     else:
                         publish(backup, old, None)
@@ -250,10 +237,10 @@ def main():
         opts.append("--omp-profile")
     if args.device_transport:
         opts += ["--device-transport", args.device_transport]
-        for flag, key in (("--app-path", "app_path"), ("--adb-serial", "adb_serial"),
-                          ("--droidpod-url", "droidpod_url"), ("--droidpod-key-file", "droidpod_key_file")):
-            if getattr(args, key):
-                opts += [flag, getattr(args, key)]
+        for key in ("app_path", "adb_serial", "droidpod_url", "droidpod_key_file", "aside_profile",
+                    "chrome_profile", "cdp_port", "browser_url"):
+            if getattr(args, key) is not None:
+                opts += ["--" + key.replace("_", "-"), str(getattr(args, key))]
     if args.host:
         opts += ["--public-host", args.host]
         print(f"원격 MCP  https://{args.host}/mcp")
@@ -263,16 +250,18 @@ def main():
         return
     if args.open and not webbrowser.open(ACCOUNT, new=2):
         print("브라우저에서 위 주소를 여세요.")
-    print(f"종료는 Ctrl+C, 상태 확인은 python3 -B connect.py --check --port {args.port}", flush=True)
+    command = host_os.command("-B", "connect.py", "--check", "--port", str(args.port))
+    print(f"종료는 Ctrl+C, 상태 확인은 {command}", flush=True)
     sys.argv = [server.__file__, *opts]
     server.main()
 
 
 if __name__ == "__main__":
+    host_os.utf8_streams()
     try:
         main()
     except KeyboardInterrupt:
         pass
-    except (OSError, RuntimeError, sqlite3.Error, ValueError, KeyError, OverflowError,
+    except (OSError, host_os.NotPrivate, RuntimeError, sqlite3.Error, ValueError, KeyError, OverflowError,
             TypeError, AttributeError, client.ClientError, http.client.HTTPException, webbrowser.Error):
         raise SystemExit("연결 실패. 저장소 권한, 키, 포트와 로컬 API 상태를 확인하세요.") from None

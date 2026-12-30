@@ -12,6 +12,8 @@ import threading
 import time
 import uuid
 
+import host_os
+import state_files
 from omation_memory import ConversationMemory
 from workspace import LEVEL, MAX_PATH, allows
 
@@ -170,8 +172,16 @@ class Ledger:
         self.stop = threading.Event()
         self.path, self.clock = Path(path).absolute(), clock
         self.read_generation = uuid.uuid4().hex
-        if create:
-            self.path.touch(0o600, exist_ok=False)
+        try:
+            state_files.directory(self.path.parent)
+            if create:
+                os.close(host_os.create_private(self.path))
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = self.path.with_name(self.path.name + suffix)
+                if os.path.lexists(sidecar):
+                    host_os.check_private(sidecar)
+        except host_os.NotPrivate as exc:
+            raise RuntimeError(f"Unsafe job ledger storage. {exc}") from None
         self.identity = self._check()
         wal_db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
         try:
@@ -265,11 +275,11 @@ class Ledger:
 
     def _check(self):
         try:
-            st = self.path.lstat()
+            st = host_os.check_private(self.path)
         except OSError:
             raise RuntimeError("Missing job ledger. Restore it before serving.") from None
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
-            raise RuntimeError("Unsafe job ledger. Expected a private regular file.")
+        except host_os.NotPrivate:
+            raise RuntimeError("Unsafe job ledger. Expected a private regular file.") from None
         return st.st_dev, st.st_ino
 
     @contextmanager
@@ -738,7 +748,7 @@ class Ledger:
         if access == "exec":
             require(ws.allow_exec, "exec_denied", 403)
         try:
-            st = os.lstat(ws.root)
+            st = host_os.stat(ws.root)
         except OSError:
             raise Problem(409, "workspace_unavailable") from None
         require(stat.S_ISDIR(st.st_mode), "workspace_unavailable", 409)

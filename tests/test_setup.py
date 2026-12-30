@@ -37,7 +37,7 @@ class SetupDiscoveryTests(FakeAsideMixin, unittest.TestCase):
     def run_cmd(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(ENTRY), *args],
-            cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=10,
+            cwd=ROOT, env=self.env, encoding="utf-8", capture_output=True, timeout=10,
         )
 
     def test_setup_aside_cdp_and_account_pool_management(self):
@@ -85,7 +85,9 @@ class SetupDiscoveryTests(FakeAsideMixin, unittest.TestCase):
         busy.bind(("127.0.0.1", 0))
         self.addCleanup(busy.close)
         busy_port = busy.getsockname()[1]
-        cfg = {"port": busy_port, "worker_port": busy_port + 1}
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            cfg = {"port": busy_port, "worker_port": other.getsockname()[1]}
         with mock.patch("builtins.input", return_value="1"), mock.patch("sys.stdout", io.StringIO()):
             api.select_ports(cfg)
         self.assertNotEqual(cfg["port"], busy_port)

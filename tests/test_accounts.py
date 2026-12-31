@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import host_os
 from ledger import DEFAULT_ACCOUNT, LEASE, WINDOW, Ledger, Problem
 
 
@@ -14,7 +15,8 @@ class AccountTests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        self.path = Path(td.name).resolve() / "jobs.sqlite3"
+        self.path = Path(td.name).resolve() / "state" / "jobs.sqlite3"
+        host_os.private_directory(self.path.parent)
         self.now = 200000
         self.db = Ledger(self.path, clock=lambda: self.now, create=True, accounts=POOL, account_cap=1)
         self.task = {"model": MODEL, "prompt": "검토", "ttl_seconds": 86400}

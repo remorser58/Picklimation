@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -37,7 +38,7 @@ class ProductTests(unittest.TestCase):
 
     def command(self, *args):
         return subprocess.run([sys.executable, "-B", str(ENTRY), *args], cwd=ROOT, env=self.env,
-                              text=True, capture_output=True, timeout=10)
+                              encoding="utf-8", capture_output=True, timeout=10)
 
     def test_first_setup_nudges_star_once_and_repeats_stay_quiet(self):
         first = self.command("setup", "--backend", "connector")
@@ -55,9 +56,10 @@ class ProductTests(unittest.TestCase):
         port, worker = ports()
         init = self.command("setup", "--backend", "connector", "--port", str(port), "--worker-port", str(worker))
         self.assertEqual(init.returncode, 0, init.stderr)
-        key = (self.home / "owner.key").read_text().strip()
+        key = (self.home / "owner.key").read_text(encoding="utf-8").strip()
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
         proc = subprocess.Popen([sys.executable, "-B", str(ENTRY), "serve"], cwd=ROOT, env=self.env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", **group)
         try:
             deadline = time.monotonic() + 5
             while True:
@@ -81,7 +83,7 @@ class ProductTests(unittest.TestCase):
             self.assertEqual(body["object"], api.ALIAS + ".readiness")
             self.assertNotIn(key, st.stdout + st.stderr)
         finally:
-            proc.terminate()
+            proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
             _, stderr = proc.communicate(timeout=5)
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertNotIn("Traceback", stderr)

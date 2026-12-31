@@ -18,7 +18,7 @@ except ImportError:
 class SDKIntegrationTests(unittest.TestCase):
     def test_chat_and_responses_with_official_openai_sdk(self):
         with tempfile.TemporaryDirectory() as td:
-            home = Path(td).resolve()
+            home = Path(td).resolve() / "state"
             auth = keys(home, True)
             db = Ledger(home / "jobs.sqlite3", create=True)
             srv = Endpoint(0, db, {"owner": auth["owner"]}, True, chat_wait=5, keyless=True, product=True)

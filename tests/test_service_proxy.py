@@ -137,7 +137,7 @@ class ServiceProxyTests(APIHarness):
         command = Path(api_product.__file__).with_name("pickle2api.py")
         return subprocess.check_output(
             [sys.executable, "-B", str(command), "relay", "--home", str(self.home)],
-            input=text, text=True, timeout=5,
+            input=text, encoding="utf-8", timeout=5,
         )
 
     def test_relay_only_reports_confirmed_answer_and_stops_after_one_job(self):

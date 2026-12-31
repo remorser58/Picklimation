@@ -6,9 +6,26 @@
   <a href="https://www.pickle.com/"><img src="pickle.webp" alt="Pickle mascot at a desk with a laptop and phone" width="80%"></a>
 </p>
 
-**Picklimation (핔동화)** connects [Pickle](https://www.pickle.com/) to a local OpenAI-compatible API for Chat Completions and Responses, a Python CLI and an MCP server. Use [pickle2cli.py](docs/skills/pickle-cli/SKILL.md) to submit prompts, pipe text and attach files. Requires Python 3.10+ on macOS or Linux.
+**Picklimation (핔동화)** connects [Pickle](https://www.pickle.com/) to a local OpenAI-compatible API for Chat Completions and Responses, a Python CLI and an MCP server. Use [pickle2cli.py](docs/skills/pickle-cli/SKILL.md) to submit prompts, pipe text and attach files. Requires Python 3.10+ on Windows, macOS or Linux.
 
-**핔동화(Picklimation)**는 [피클(Pickle)](https://www.pickle.com/)을 로컬 OpenAI 호환 API와 MCP 서버로 연결합니다. [pickle2cli.py](docs/skills/pickle-cli/SKILL.md)로 터미널에서 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. macOS와 Linux에서 Python 3.10 이상으로 실행하며 외부 Python 패키지가 필요 없습니다.
+**핔동화(Picklimation)**는 [피클(Pickle)](https://www.pickle.com/)을 로컬 OpenAI 호환 API와 MCP 서버로 연결합니다. [pickle2cli.py](docs/skills/pickle-cli/SKILL.md)로 터미널에서 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. Windows, macOS, Linux에서 Python 3.10 이상으로 실행하며 외부 Python 패키지가 필요 없습니다.
+
+## Windows quick start
+
+Use native Python 3.10 or newer in PowerShell from the repository root. Set up the connector and start its two loopback listeners.
+
+```powershell
+python -B pickle2api.py setup --backend connector
+python -B pickle2api.py serve
+```
+
+In a second terminal, run `python -B pickle2api.py relay` to handle one turn manually or attach an MCP worker. Run `python -B pickle2api.py status` to check readiness. Stop the server with Ctrl+C.
+
+Use `python` for the `python3` commands below. The optional `python -B pickle2cli.py install-cli --json` command creates `pickle.cmd`. Add its directory to PATH or use the script directly. Generate the owner or lead MCP configuration with `python -B config.py omp` or `python -B config.py lead`.
+
+On Windows, `cmd.exe` can expand `%TEMP%` and similar text in a `.cmd` argument, even from PowerShell. To keep the text literal, run `python -B pickle2cli.py ask 'Explain %TEMP%'` from the repository in PowerShell. For arbitrary input, pipe UTF-8 text to `python -B pickle2cli.py ask -`.
+
+Android, Aside, CDP and connector modes support Windows. Pickle.app, iPhone Mirroring and workspace command execution require macOS. Use a local NTFS folder for state. The gateway creates private Windows access lists and refuses links, junctions and shared state. See [Operations](OPERATIONS.md) for setup details.
 
 ## Pickle service proxy
 
@@ -37,7 +54,7 @@ Start the server, then run `python3 -B pickle2api.py status` in a second termina
 - **macOS Desktop App (`--backend macos`)**: Accessibility (`osascript` JXA via stdin) bridge for `/Applications/Pickle.app`.
 - **Android / DroidPod (`--backend droid`)**: Local `adb` UIAutomator or remote authenticated [DroidPod](https://github.com/remorser58/droidpod) MCP over HTTPS/loopback HTTP.
 - **Experimental browser modes**. Use an explicitly selected Aside profile or loopback CDP port with a compatible chat URL.
-- **Remote Connector / MCP Worker (`--backend connector`)**: Long-polling (`/work/reserve?wait=...`) HTTP & MCP worker queue with bounded local workspace manipulation & `sandbox-exec` isolation.
+- **Remote Connector / MCP Worker (`--backend connector`)**: Long-polling (`/work/reserve?wait=...`) HTTP & MCP worker queue with bounded local workspace manipulation & macOS-only `sandbox-exec` isolation.
 
 Related sibling projects:
 - [Bot Hub (`bothub`)](https://github.com/remorser58/bothub): Unified local orchestrator and shared agent threads across providers and external bots.
@@ -72,7 +89,7 @@ python3 -B pickle2api.py serve
 python3 -B pickle2api.py setup --backend droid --droidpod-url https://phone.example.com/mcp --droidpod-key-file ~/.picklimation/droidpod.key
 python3 -B pickle2api.py serve
 
-# 5) Connector / Remote Worker mode (macOS & Linux)
+# 5) Connector / Remote Worker mode (Windows, macOS & Linux)
 python3 -B pickle2api.py setup --backend connector
 python3 -B pickle2api.py serve
 ```
@@ -83,7 +100,7 @@ python3 -B pickle2api.py serve
 |---|---|
 | Base URL | `http://127.0.0.1:8085/v1` |
 | Model ID | `pickle2api` or `picklimation` |
-| Owner Key | `~/.picklimation/owner.key` (`0600`) |
+| Owner Key | `~/.picklimation/owner.key` (private ACL on Windows, `0600` on Unix) |
 | Endpoints | `/v1/chat/completions`, `/v1/responses`, `/v1/jobs`, `/v1/accounts`, `/v1/quota`, `/v1/readiness`, `/v1/health`, `/v1/capabilities`, `/v1/device/*`, `/v1/workspace/*` |
 | Transport | HTTP/1.1 persistent keep-alive, SQLite WAL + instant condition wakeup |
 
@@ -106,13 +123,13 @@ Pin a request to a specific pool member with `X-Worker-Account: team-a` on `/v1/
 Generate the MCP config snippet with `python3 -B config.py omp`:
 - **Queue tools**: `picklimation_submit`, `picklimation_get`, `picklimation_cancel`, `picklimation_runs`, `picklimation_accounts`, `picklimation_quota`
 - **Device & Web inspection / safe control**: `pickle_device_status`, `pickle_device_observe`, `pickle_device_control`, `pickle_device_send`
-- **Bounded workspace tools** (when `--workspace` is enabled): `pickle_workspace_list`, `pickle_workspace_read`, `pickle_workspace_search`, `pickle_workspace_write`, `pickle_workspace_edit`, `pickle_workspace_exec`
+- **Bounded workspace tools** (when `--workspace` is enabled): `pickle_workspace_list`, `pickle_workspace_read`, `pickle_workspace_search`, `pickle_workspace_write`, `pickle_workspace_edit`, `pickle_workspace_exec` (macOS only)
 
 ## Safety and recovery
 
 - **Manual approval**. When the bridge detects a confirmation prompt, inspect it in the app. UI automation cannot verify the provider’s billing or guarantee detection of every prompt.
 - **No automatic retry (`uncertain`)**: Interrupted, timed-out, or ambiguous UI dispatches record a durable single-send `receipt.json` and place the route/account on hold rather than risking duplicate prompts.
-- **Loopback isolation**: Owner (`8085`) and Connector (`8086`) listeners enforce separate `0600` keys, reject browser `Origin` headers, validate `Host`, and store all SQLite ledgers in private `0700` directories with WAL mode.
+- **Loopback isolation**. Owner and connector listeners enforce separate private keys, reject browser `Origin` headers and validate `Host`. The ledger uses SQLite WAL in a private directory. On macOS and Linux the directory mode is `0700` and key files use `0600`.
 
 ## Offline Verification & Release Build
 

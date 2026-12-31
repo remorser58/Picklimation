@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 
+import host_os
 import ledger
 from ledger import PROMPT_BYTES, VERSION, Ledger
 from server import Endpoint, HINTS, account_key, keys, worker_account
@@ -23,7 +24,7 @@ class APIHarness(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        self.home = Path(td.name).resolve()
+        self.home = Path(td.name).resolve() / "state"
         store = self.home / "jobs.sqlite3"
         self.auth = keys(self.home, True)
         self.db = Ledger(store, create=True)
@@ -156,7 +157,7 @@ class APITests(APIHarness):
         self.assertEqual(missing, [], f"Missing HINTS entries: {missing}, computed={computed}")
 
     def test_cli_to_mcp_roundtrip(self):
-        env = {"PICKLIMATION_HOME": str(self.home), "PICKLIMATION_PORT": str(self.owner.server_port),
+        env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "PICKLIMATION_HOME": str(self.home), "PICKLIMATION_PORT": str(self.owner.server_port),
                "LC_ALL": "C.UTF-8"}
         cmd = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "client.py")]
         sent = subprocess.check_output(cmd + ["submit", self.model, "검증", "--key", "first"], env=env)

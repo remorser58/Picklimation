@@ -1,8 +1,10 @@
 """Resolve each account to one physical target before saving or serving."""
 from argparse import Namespace
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import host_os
 from browser_bridge import (ASIDE_PROFILE, CHROME_PROFILE, DEFAULT_CDP_PORT, BrowserError,
                             BrowserTarget, provider_url, validate_cdp_port)
 from device_bridge import (DEFAULT_MACOS_APP, DEVICE_SERIAL, DeviceTarget, validate_droidpod_url)
@@ -66,6 +68,8 @@ def _device(kind: str, name: str, entry: dict) -> DeviceTarget:
         if field in entry and (not isinstance(entry[field], str) or not entry[field].strip()):
             raise SystemExit(f"[{name}] {field} 설정을 확인하세요.")
     if kind == "macos":
+        if sys.platform != "darwin":
+            raise SystemExit("The macOS backend requires a Mac with Accessibility and osascript.")
         path = entry.get("app_path", DEFAULT_MACOS_APP)
         if name != DEFAULT_ACCOUNT and "app_path" not in entry:
             raise SystemExit(f"[{name}] --app-path에 별도 제어 대상을 지정하세요.")
@@ -105,6 +109,8 @@ def resolve(config: dict) -> list[DeviceTarget | BrowserTarget]:
     group = "browser_accounts" if kind in BROWSERS else "device_accounts"
     targets, owners = [], {}
     for name, entry in [(DEFAULT_ACCOUNT, config), *config.get(group, {}).items()]:
+        if not host_os.usable_name(name):
+            raise SystemExit(f"[{name}] 이 운영체제에서 폴더 이름으로 쓸 수 없는 계정입니다. 다른 이름을 지정하세요.")
         if isinstance(entry, str) and kind in BROWSERS:
             entry = {"url": entry}
         if not isinstance(entry, dict):

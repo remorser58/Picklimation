@@ -1,4 +1,5 @@
 """SQLite WAL, long-poll reserve wakeup and aside/cdp device recovery tests."""
+from contextlib import closing
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -7,6 +8,7 @@ import threading
 import time
 import unittest
 
+import host_os
 from ledger import Ledger, VERSION, is_device_transport
 
 
@@ -14,13 +16,14 @@ class LedgerParityTests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        self.home = Path(td.name).resolve()
+        self.home = Path(td.name).resolve() / "state"
+        host_os.private_directory(self.home)
         self.store = self.home / "jobs.sqlite3"
 
     def test_wal_enabled_and_version_0_3_0(self):
-        self.assertEqual(VERSION, "0.3.0")
+        self.assertEqual(VERSION, "0.3.1")
         db = Ledger(self.store, create=True)
-        with sqlite3.connect(self.store) as raw:
+        with closing(sqlite3.connect(self.store)) as raw:
             mode = raw.execute("PRAGMA journal_mode").fetchone()[0]
         self.assertEqual(mode.lower(), "wal")
         self.assertIsNotNone(db.quota())

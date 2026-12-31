@@ -8,11 +8,12 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import sys
-import tempfile
 import webbrowser
 
+import host_os
+import state_files
+import api_product
 import client
 import config
 import omp_profile
@@ -22,7 +23,6 @@ from ledger import is_device_transport
 
 MODEL, = server.MODELS
 ENV = MODEL.upper()
-PORT, WORKER = 8085, 8086
 ACCOUNT = "https://www.pickle.com/"
 
 
@@ -41,8 +41,8 @@ def cli():
     p.add_argument("--open", action="store_true", help="실행 시 공식 Pickle 페이지를 브라우저에서 엽니다.")
     p.add_argument("--omp-profile", action="store_true",
                    help="server.py omp-profile build로 만든 OMP 프로필을 작업마다 함께 전달합니다.")
-    p.add_argument("--port", type=int, default=os.getenv(ENV + "_PORT", str(PORT)))
-    p.add_argument("--worker-port", type=int, default=os.getenv(ENV + "_WORKER_PORT", str(WORKER)))
+    p.add_argument("--port", type=int, default=os.getenv(ENV + "_PORT"))
+    p.add_argument("--worker-port", type=int, default=os.getenv(ENV + "_WORKER_PORT"))
     p.add_argument("--host", type=str.lower, help="이미 운영 중인 HTTPS 프록시의 DNS 이름")
     p.add_argument("--device-transport", choices=("macos", "droid", "aside", "cdp"))
     p.add_argument("--app-path")
@@ -54,6 +54,9 @@ def cli():
     p.add_argument("--cdp-port", type=int)
     p.add_argument("--browser-url")
     a = p.parse_args()
+    a.home = Path(os.getenv(ENV + "_HOME") or server.DEFAULT_HOME).expanduser().absolute()
+    if a.port is None or (a.worker_port is None and not a.check):
+        api_product.listener_ports(a, api_product.read_config(a.home))
     if a.open and (a.check or a.prepare):
         p.error("--open은 서버를 시작할 때만 사용하세요.")
     if not 1 <= a.port <= 65535:
@@ -69,17 +72,21 @@ def cli():
     return a
 
 
-def verify_file(path):
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or info.st_nlink != 1):
-        raise SystemExit("본인 전용 일반 파일만 사용하세요. 링크는 허용하지 않습니다.")
+def read_fragment(path):
+    try:
+        return host_os.read_private(path, 131072)[0]
+    except host_os.NotPrivate as exc:
+        raise SystemExit(str(exc)) from None
 
 
-# Generated v0.2.0 connectors, normalized to exclude the user's host.
+# Fingerprints of shipped plain and profiled connectors, with the owner's host normalized.
 EARLIER = frozenset({
+    "fe70ae9e0ff9174ba24ca8522f0777a482b14f0b9ef2cf18af5064b1716e54ca",
+    "95cb3dbaf119125cd454d297f92b443de2c85a1813b6535f87aca75c5deeb9d6",
     "77000a5388dea7c05e78578e21d781ad453c8911def54279113ac8d6c1096d93",
     "0ffe952caf353720f2424fca0862c8b1eaebec228ce0b1797c19e550e1b05258",
+    "2b8776b3cc696802d9423ac9e8ae21a43ece4fbbab1757e0bca058c187888878",
+    "e2483ca062c077d1a808319c82c07997c2e69e977d721196a192899fbd00625f",
 })
 
 
@@ -92,11 +99,8 @@ def canonical(spec, host=None):
 def fragment_update(path, data, *, preserve=False, alternates=()):
     if not os.path.lexists(path):
         return True, None
-    verify_file(path)
     try:
-        if path.stat().st_size > 131072:
-            raise ValueError
-        raw = path.read_bytes()
+        raw = read_fragment(path)
         old = client.decode(raw)
         forms = [data]
         if path.name != "omp.json":
@@ -130,21 +134,12 @@ def fragment_update(path, data, *, preserve=False, alternates=()):
 
 
 def publish(path, data, previous):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
-        try:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-            if previous is None:
-                os.link(f.name, path)
-            else:
-                verify_file(path)
-                if path.read_bytes() != previous:
-                    raise SystemExit("설정이 변경되어 덮어쓰지 않았습니다.")
-                os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+    def unchanged():
+        if read_fragment(path) != previous:
+            raise SystemExit("설정이 변경되어 덮어쓰지 않았습니다.")
+
+    encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    state_files.publish(path, encoded, create=previous is None, verify=unchanged if previous is not None else None)
 
 
 def prepare(home, host, profiled=False):
@@ -180,8 +175,7 @@ def prepare(home, host, profiled=False):
                 if old["mcpServers"][MODEL]["args"] != omp[1]["mcpServers"][MODEL]["args"]:
                     backup = home / ("omp.json." + hashlib.sha256(old_omp).hexdigest()[:16] + ".bak")
                     if os.path.lexists(backup):
-                        verify_file(backup)
-                        if backup.read_bytes() != old_omp:
+                        if read_fragment(backup) != old_omp:
                             raise SystemExit("기존 OMP 백업을 확인하세요. 설정은 변경하지 않았습니다.")
                     else:
                         publish(backup, old, None)
@@ -234,26 +228,24 @@ def main():
         check()
         return
     os.umask(0o077)
-    home = Path(os.getenv(ENV + "_HOME") or server.DEFAULT_HOME).expanduser().absolute()
+    home = args.home
     if args.host:
-        import api_product
         import targets
         targets.check_worker_host(args.host, args.device_transport or api_product.read_config(home).get("backend"))
     first_setup = prepare(home, args.host, args.omp_profile)
     print("OMP 설정 조각", home / "omp.json")
     print("서비스 확인", ACCOUNT)
     if first_setup:
-        import api_product
         api_product.nudge_star_once(True)
     opts = ["serve", "--require-idle", "--port", str(args.port), "--worker-port", str(args.worker_port)]
     if args.omp_profile:
         opts.append("--omp-profile")
     if args.device_transport:
         opts += ["--device-transport", args.device_transport]
-        for flag, key in (("--app-path", "app_path"), ("--adb-serial", "adb_serial"),
-                          ("--droidpod-url", "droidpod_url"), ("--droidpod-key-file", "droidpod_key_file")):
-            if getattr(args, key):
-                opts += [flag, getattr(args, key)]
+        for key in ("app_path", "adb_serial", "droidpod_url", "droidpod_key_file", "aside_profile",
+                    "chrome_profile", "cdp_port", "browser_url"):
+            if getattr(args, key) is not None:
+                opts += ["--" + key.replace("_", "-"), str(getattr(args, key))]
     if args.host:
         opts += ["--public-host", args.host]
         print(f"원격 MCP  https://{args.host}/mcp")
@@ -263,16 +255,18 @@ def main():
         return
     if args.open and not webbrowser.open(ACCOUNT, new=2):
         print("브라우저에서 위 주소를 여세요.")
-    print(f"종료는 Ctrl+C, 상태 확인은 python3 -B connect.py --check --port {args.port}", flush=True)
+    command = host_os.command("-B", "connect.py", "--check", "--port", str(args.port))
+    print(f"종료는 Ctrl+C, 상태 확인은 {command}", flush=True)
     sys.argv = [server.__file__, *opts]
     server.main()
 
 
 if __name__ == "__main__":
+    host_os.utf8_streams()
     try:
         main()
     except KeyboardInterrupt:
         pass
-    except (OSError, RuntimeError, sqlite3.Error, ValueError, KeyError, OverflowError,
+    except (OSError, host_os.NotPrivate, RuntimeError, sqlite3.Error, ValueError, KeyError, OverflowError,
             TypeError, AttributeError, client.ClientError, http.client.HTTPException, webbrowser.Error):
         raise SystemExit("연결 실패. 저장소 권한, 키, 포트와 로컬 API 상태를 확인하세요.") from None

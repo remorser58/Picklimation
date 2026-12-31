@@ -12,6 +12,9 @@ name: Offline CI
         type: boolean
         default: false
 
+env:
+  OMATION_MEMORY_WRITER: "off"
+
 permissions:
   contents: read
 
@@ -27,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.10", "3.12", "3.14"]
     env:
       PYTHONDONTWRITEBYTECODE: "1"
@@ -43,6 +46,10 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Run Python offline regression suites
         run: python -B -m unittest discover -s tests -v
+      - name: Run the gateway checks as named modules
+        run: >-
+          python -B -m unittest -v tests.test_2cli tests.test_api_product tests.test_browser_bridge
+          tests.test_device_bridge tests.test_local_mcp tests.test_service_proxy tests.test_setup
       - name: Check official OpenAI SDK against loopback endpoints
         if: matrix.python == '3.12'
         run: |

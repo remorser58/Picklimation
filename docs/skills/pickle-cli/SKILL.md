@@ -5,7 +5,7 @@ description: Use Picklimation (`pickle` / `pickle2cli.py`) for Pickle AI queries
 
 # Picklimation CLI (`pickle` / `pickle2cli.py`)
 
-Agent-native CLI wrapper around the local `Picklimation` owner HTTP API (`http://127.0.0.1:8085`, key `~/.picklimation/owner.key`).
+Agent-native CLI wrapper around the local `Picklimation` owner HTTP API (`http://127.0.0.1:8085`, key `~/.picklimation/owner.key`). On Windows use `python` in PowerShell. The optional `install-cli` command creates `pickle.cmd` in the selected directory. Put that directory on PATH before invoking `pickle`.
 
 ## Commands
 

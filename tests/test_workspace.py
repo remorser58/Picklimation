@@ -2,7 +2,6 @@
 import ast
 from concurrent.futures import ThreadPoolExecutor
 import errno
-import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -13,6 +12,8 @@ from tempfile import TemporaryDirectory
 import time
 from unittest import TestCase, mock, skipUnless
 
+import host_os
+from tests import host_support
 import workspace
 from workspace import REASONS, TOOLS, Workspace, MAX_FILE, MAX_LARGE, OUTPUT_HEAD, OUTPUT_TAIL
 
@@ -23,13 +24,13 @@ class WorkspaceTests(TestCase):
         self.addCleanup(tmp.cleanup)
         self.temp = Path(tmp.name).resolve()
         self.root = self.temp / "repo"
-        self.root.mkdir()
+        host_os.private_directory(self.root)
         self.src = self.root / "src"
         self.src.mkdir()
         self.file = self.src / "main.py"
-        self.file.write_text("안녕하세요\nprint(45)\n", encoding="utf-8")
+        self.file.write_text("안녕하세요\nprint(45)\n", encoding="utf-8", newline="\n")
         self.outside = self.temp / "outside.md"
-        self.outside.write_text("outside")
+        self.outside.write_text("outside", encoding="utf-8")
         self.ro = Workspace(str(self.root))
         self.rw = Workspace(str(self.root), allow_write=True)
 
@@ -70,7 +71,7 @@ class WorkspaceTests(TestCase):
     def test_every_refusal_has_a_reason_text(self):
         # Read from the syntax tree: the word of each _require and ValueError call.
         codes, computed = {"invalid_workspace_request"}, set()
-        for node in ast.walk(ast.parse(Path(workspace.__file__).read_text())):
+        for node in ast.walk(ast.parse(Path(workspace.__file__).read_text(encoding="utf-8"))):
             name = isinstance(node, ast.Call) and getattr(node.func, "id", None)
             if name not in ("_require", "ValueError"):
                 continue
@@ -109,7 +110,7 @@ class WorkspaceTests(TestCase):
                 for op in (self.read, self.create):
                     with self.assertRaises(ValueError):
                         op(path)
-        self.assertEqual(self.outside.read_text(), "outside")
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "outside")
 
     def test_new_file_and_optimistic_replace(self):
         path = "src/설명.md"
@@ -132,7 +133,7 @@ class WorkspaceTests(TestCase):
                        {"expected_sha256":old["sha256"], "create":True}):
             with self.assertRaises(ValueError):
                 self.rw.call("workspace_write", {"path":"src/main.py", "content":"changed", **kwargs})
-        for mode in (0o700, 0o400):
+        for mode in ((0o400,) if os.name == "nt" else (0o700, 0o400)):
             self.file.chmod(mode)
             with self.assertRaisesRegex(ValueError, "^write_denied$"):
                 self.replace(old["sha256"], "changed")
@@ -153,7 +154,7 @@ class WorkspaceTests(TestCase):
                       "\x7fdel", "a\u0085b", "\0unsafe", "\u202ebidi", "GITHUB_TOKEN = 'sample'", "password: hidden",
                       "AWS_SECRET_ACCESS_KEY=example", "https://user:pass@example.test",
                       "-----BEGIN RSA PRIVATE KEY-----", "Bearer opaque-key", "x"*(MAX_FILE+1)):
-            self.file.write_text(value, encoding="utf-8")
+            self.file.write_text(value, encoding="utf-8", newline="\n")
             with self.subTest(prefix=value[:4]):
                 with self.assertRaises(ValueError):
                     self.read()
@@ -167,10 +168,13 @@ class WorkspaceTests(TestCase):
         self.assertEqual(self.read("limit.txt")["bytes"], MAX_FILE)
 
     def test_special_files_and_links_are_never_followed(self):
-        (self.root/"link").symlink_to(self.temp, target_is_directory=True)
+        host_support.link_folder(self.root / "link", self.temp)
         (self.root/"victim.md").symlink_to(self.outside)
         os.link(self.outside, self.root/"hard.md")
-        os.mkfifo(self.root/"pipe.txt")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.root / "pipe.txt")
+        else:
+            host_support.link_folder(self.root / "pipe.txt", self.temp)
         for path in ("link/outside.md", "victim.md", "hard.md", "pipe.txt"):
             for op in (self.read, self.create):
                 with self.assertRaises(ValueError):
@@ -178,13 +182,13 @@ class WorkspaceTests(TestCase):
             with self.assertRaises(ValueError):
                 self.replace(hashlib.sha256(b"outside").hexdigest(), "changed", path)
         self.assertFalse(self.ro.call("workspace_search", {"query":"outside"})["matches"])
-        self.assertEqual(self.outside.read_text(), "outside")
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "outside")
         self.assertEqual(self.ro.call("workspace_list", {})["entries"],
                          [{"path":"src","type":"directory"}])
 
     def test_root_replacement_fails_closed(self):
         bad = self.temp/"elsewhere"
-        bad.symlink_to(self.root, target_is_directory=True)
+        host_support.link_folder(bad, self.root)
         for path in ("/", "..", "./folder", "/proc", "/tmp", str(bad), str(bad/"src")):
             with self.assertRaises(ValueError):
                 Workspace(path)
@@ -211,7 +215,7 @@ class WorkspaceTests(TestCase):
             with self.assertRaisesRegex(ValueError, "^workspace_unavailable$"):
                 self.replace(old["sha256"],"incomplete")
         self.assertEqual(old, self.read())
-        with mock.patch("workspace.os.fsync", side_effect=[None,OSError(errno.EIO,"disk")]):
+        with mock.patch("workspace.host_os.sync_folder", side_effect=OSError(errno.EIO, "disk")):
             with self.assertRaisesRegex(ValueError, "^commit_unconfirmed$"):
                 self.replace(old["sha256"],"check this")
         self.assertEqual(self.read()["content"],"check this")
@@ -219,7 +223,7 @@ class WorkspaceTests(TestCase):
 
     def test_a_large_file_is_read_in_parts_of_whole_lines(self):
         text = "".join(f"줄 {n:05d} 내용입니다\n" for n in range(1, 3001))
-        self.file.write_text(text, encoding="utf-8")
+        self.file.write_text(text, encoding="utf-8", newline="\n")
         raw = text.encode()
         self.assertGreater(len(raw), MAX_FILE)
         first = self.read()
@@ -241,13 +245,13 @@ class WorkspaceTests(TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError) as refused:
                 self.ro.call("workspace_read", {"path": "src/main.py", **args})
             self.assertEqual(str(refused.exception), reason or "invalid_workspace_request")
-        self.file.write_text("x" * (MAX_FILE + 1))
+        self.file.write_text("x" * (MAX_FILE + 1), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "^line_too_long$"):
             self.read()
-        self.file.write_text("y\n" * (MAX_LARGE // 2 + 1))
+        self.file.write_text("y\n" * (MAX_LARGE // 2 + 1), newline="\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "^file_too_large$"):
             self.read()
-        self.file.write_text("no newline at the end")
+        self.file.write_text("no newline at the end", encoding="utf-8")
         whole = self.ro.call("workspace_read", {"path": "src/main.py", "start_line": 1})
         self.assertEqual((whole["content"], whole["total_lines"], whole["truncated"]),
                          ("no newline at the end", 1, False))
@@ -270,31 +274,31 @@ class WorkspaceTests(TestCase):
                 self.edit(old, new, **more)
             self.assertEqual(str(refused.exception), reason or "invalid_workspace_request")
         self.assertEqual(self.read()["sha256"], done["sha256"])
-        self.file.write_text("a = 1\nb = 1\n")
+        self.file.write_text("a = 1\nb = 1\n", newline="\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "^text_not_unique$"):
             self.edit("= 1", "= 2")
         self.assertEqual(self.edit("= 1", "= 2", replace_all=True)["replacements"], 2)
-        self.assertEqual(self.file.read_text(), "a = 2\nb = 2\n")
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "a = 2\nb = 2\n")
         self.assertEqual(self.edit("b = 2\n", "", expected_sha256=self.read()["sha256"])["bytes"], 6)
         with self.assertRaisesRegex(ValueError, "^read_only$"):
             self.ro.call("workspace_edit", {"path": "src/main.py", "old_text": "a", "new_text": "b"})
-        self.file.chmod(0o700)
+        self.file.chmod(0o400 if os.name == "nt" else 0o700)
         with self.assertRaisesRegex(ValueError, "^write_denied$"):
             self.edit("a = 2", "a = 3")
-        self.assertEqual(self.file.read_text(), "a = 2\n")
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "a = 2\n")
         self.assertFalse(list(self.src.glob(".work-*")))
 
     def test_an_edit_reaches_a_file_too_large_for_one_call(self):
         text = "".join(f"value_{n} = {n}\n" for n in range(6000))
-        self.file.write_text(text)
+        self.file.write_text(text, newline="\n", encoding="utf-8")
         self.assertGreater(len(text), MAX_FILE)
         self.edit("value_5999 = 5999\n", "value_5999 = 'last'\n")
-        self.assertEqual(self.file.read_text(), text.replace("= 5999\n", "= 'last'\n"))
+        self.assertEqual(self.file.read_text(encoding="utf-8"), text.replace("= 5999\n", "= 'last'\n"))
 
     def test_directories_are_made_moved_and_removed_without_overwriting(self):
         made = self.rw.call("workspace_mkdir", {"path": "docs"})
         self.assertEqual(made, {"path": "docs", "created": True})
-        self.assertEqual(os.stat(self.root / "docs").st_mode & 0o777, 0o700)
+        host_support.assert_private(self, self.root / "docs")
         for path, reason in (("docs", "already_exists"), ("none/deep", "not_found"), (".", "path_denied"),
                              (".hidden", "path_denied"), ("hooks", "path_denied"), ("../up", "path_denied")):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, f"^{reason}$"):
@@ -323,7 +327,7 @@ class WorkspaceTests(TestCase):
                 ({"path": ".", "to": "docs/all"}, "path_denied")):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, f"^{reason}$"):
                 self.rw.call("workspace_move", args)
-        self.assertEqual((self.root / "src" / "other.md").read_text(), "kept")
+        self.assertEqual((self.root / "src" / "other.md").read_text(encoding="utf-8"), "kept")
         # A rename would silently replace an empty directory. The move refuses it first.
         self.rw.call("workspace_mkdir", {"path": "empty"})
         with self.assertRaisesRegex(ValueError, "^already_exists$"):
@@ -333,12 +337,15 @@ class WorkspaceTests(TestCase):
         self.assertEqual(self.read("src/manual/guide.md")["bytes"], 26)
         with self.assertRaisesRegex(ValueError, "^read_only$"):
             self.ro.call("workspace_move", {"path": "src/other.md", "to": "src/else.md"})
-        self.assertEqual(self.outside.read_text(), "outside")
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "outside")
 
     def test_a_delete_needs_the_version_that_was_read(self):
         digest = self.read()["sha256"]
         (self.root / "link.md").symlink_to(self.outside)
-        os.mkfifo(self.root / "pipe.txt")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.root / "pipe.txt")
+        else:
+            host_support.link_folder(self.root / "pipe.txt", self.temp)
         for args, reason in (({"path": "src/main.py"}, "sha256_required"),
                              ({"path": "src/main.py", "expected_sha256": "0" * 64}, "stale_revision"),
                              ({"path": "src/main.py", "expected_sha256": "short"}, "invalid_workspace_request"),
@@ -355,7 +362,7 @@ class WorkspaceTests(TestCase):
         with self.assertRaisesRegex(ValueError, "^read_only$"):
             self.ro.call("workspace_delete", {"path": "src/main.py", "expected_sha256": digest})
         self.assertTrue(self.file.exists() and (self.root / "link.md").is_symlink())
-        self.assertEqual(self.outside.read_text(), "outside")
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "outside")
         self.assertEqual(self.rw.call("workspace_delete", {"path": "src/main.py", "expected_sha256": digest}),
                          {"path": "src/main.py", "deleted": "file"})
         self.assertEqual(self.rw.call("workspace_delete", {"path": "src"}), {"path": "src", "deleted": "directory"})
@@ -363,7 +370,7 @@ class WorkspaceTests(TestCase):
 
     def test_delete_and_move_keep_what_write_protects(self):
         digest = self.read()["sha256"]
-        for mode in (0o444, 0o755):
+        for mode in ((0o444,) if os.name == "nt" else (0o444, 0o755)):
             self.file.chmod(mode)
             for name, args in (("workspace_delete", {"path": "src/main.py", "expected_sha256": digest}),
                                ("workspace_move", {"path": "src/main.py", "to": "src/other.py"})):
@@ -374,9 +381,9 @@ class WorkspaceTests(TestCase):
         # Moving a folder moves what is in it. Only what the tools could move one by one goes along.
         pkg = self.root / "pkg"
         pkg.mkdir()
-        (pkg / "mod.py").write_text("x = 1\n")
+        (pkg / "mod.py").write_text("x = 1\n", encoding="utf-8")
         (pkg / "inner").mkdir()
-        (pkg / "inner" / "notes.md").write_text("ok")
+        (pkg / "inner" / "notes.md").write_text("ok", encoding="utf-8")
         def plant(name):
             path = pkg / "inner" / name
             if name == ".git":
@@ -384,23 +391,31 @@ class WorkspaceTests(TestCase):
             elif name == "link.md":
                 path.symlink_to(self.outside)
             else:
-                path.write_text("x")
-                path.chmod(0o755 if name == "run.py" else 0o644)
+                path.write_text("x", encoding="utf-8")
+                if name == "run.py":
+                    path.chmod(0o444 if os.name == "nt" else 0o755)
             return path
         for name in (".env", "conftest.py", "run.py", ".git", "link.md", "tool.exe"):
             path = plant(name)
             with self.subTest(entry=name), self.assertRaisesRegex(ValueError, "^directory_not_served$"):
                 self.rw.call("workspace_move", {"path": "pkg", "to": "tests"})
+            if name == "run.py":
+                path.chmod(0o644)
             path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink()
         self.assertEqual(self.rw.call("workspace_move", {"path": "pkg", "to": "tests"})["moved"], "directory")
-        self.assertEqual((self.root / "tests" / "inner" / "notes.md").read_text(), "ok")
+        self.assertEqual((self.root / "tests" / "inner" / "notes.md").read_text(encoding="utf-8"), "ok")
 
     def test_a_move_out_of_a_locked_folder_leaves_one_name(self):
         locked = self.root / "locked"
         locked.mkdir()
-        (locked / "a.md").write_text("a")
-        locked.chmod(0o555)
-        self.addCleanup(locked.chmod, 0o755)
+        (locked / "a.md").write_text("a", encoding="utf-8")
+        if os.name == "nt":
+            # An open file without delete sharing prevents a rename on Windows.
+            held = (locked / "a.md").open("rb")
+            self.addCleanup(held.close)
+        else:
+            locked.chmod(0o555)
+            self.addCleanup(locked.chmod, 0o755)
         with self.assertRaisesRegex(ValueError, "^workspace_unavailable$"):
             self.rw.call("workspace_move", {"path": "locked/a.md", "to": "a.md"})
         self.assertEqual(((locked / "a.md").stat().st_nlink, (self.root / "a.md").exists()), (1, False))
@@ -408,21 +423,22 @@ class WorkspaceTests(TestCase):
 
     def test_a_folder_held_by_another_change_is_reported_as_busy(self):
         digest = self.read()["sha256"]
-        held = os.open(self.src, os.O_RDONLY)
+        held = host_os.open(self.src, workspace._DIR)
         self.addCleanup(os.close, held)
-        fcntl.flock(held, fcntl.LOCK_EX)
-        for name, args in (("workspace_write", {"path": "src/main.py", "content": "x", "expected_sha256": digest}),
-                           ("workspace_edit", {"path": "src/main.py", "old_text": "45", "new_text": "46"}),
-                           ("workspace_mkdir", {"path": "src/inner"}),
-                           ("workspace_delete", {"path": "src/main.py", "expected_sha256": digest}),
-                           ("workspace_move", {"path": "src/main.py", "to": "moved.py"})):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^busy$"):
-                self.rw.call(name, args)
+        # A Windows mutex belongs to its thread. Make the competing change on another one.
+        with host_os.folder_lock(held), ThreadPoolExecutor(max_workers=1) as pool:
+            for name, args in (("workspace_write", {"path": "src/main.py", "content": "x", "expected_sha256": digest}),
+                               ("workspace_edit", {"path": "src/main.py", "old_text": "45", "new_text": "46"}),
+                               ("workspace_mkdir", {"path": "src/inner"}),
+                               ("workspace_delete", {"path": "src/main.py", "expected_sha256": digest}),
+                               ("workspace_move", {"path": "src/main.py", "to": "moved.py"})):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^busy$"):
+                    pool.submit(self.rw.call, name, args).result()
         self.assertEqual(self.read()["sha256"], digest)
         self.assertFalse((self.root / "moved.py").exists())
 
     def test_an_edit_that_grows_a_file_past_its_limit_says_so(self):
-        self.file.write_text("x" * (MAX_LARGE - 13) + "END")
+        self.file.write_text("x" * (MAX_LARGE - 13) + "END", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "^text_too_large$"):
             self.edit("END", "END" + "y" * 97)
         self.assertEqual(self.file.stat().st_size, MAX_LARGE - 10)
@@ -452,7 +468,7 @@ class WorkspaceTests(TestCase):
     def test_a_folder_is_moved_only_where_its_files_stay_reachable(self):
         deep = self.root.joinpath("pkg", *"abcdefghi")
         deep.mkdir(parents=True)
-        (deep / "x.md").write_text("deep")
+        (deep / "x.md").write_text("deep", encoding="utf-8")
         target = "/".join("t" + str(n) for n in range(1, 8))
         self.root.joinpath(*target.split("/")).mkdir(parents=True)
         with self.assertRaisesRegex(ValueError, "^directory_not_served$"):
@@ -461,16 +477,16 @@ class WorkspaceTests(TestCase):
         self.assertEqual(self.read("t1/pkg/a/b/c/d/e/f/g/h/i/x.md")["content"], "deep")
 
     def test_a_search_skips_a_file_that_does_not_fit_and_goes_on(self):
-        (self.root / "fixtures.json").write_text("a\n" * 346000)
-        (self.root / "notes.md").write_text("b\n" * 214000)
+        (self.root / "fixtures.json").write_text("a\n" * 346000, newline="\n", encoding="utf-8")
+        (self.root / "notes.md").write_text("b\n" * 214000, newline="\n", encoding="utf-8")
         found = self.ro.call("workspace_search", {"query": "print("})
         self.assertEqual((found["matches"], found["truncated"]),
                          ([{"path": "src/main.py", "line": 2, "snippet": "print(45)"}], True))
 
     def test_bounded_recursion(self):
-        self.file.write_text("needle\n"*100)
-        (self.src/"hide.txt").write_text("needle\nsecret = 'never'\n")
-        (self.src/".hidden.py").write_text("needle\n")
+        self.file.write_text("needle\n"*100, newline="\n", encoding="utf-8")
+        (self.src/"hide.txt").write_text("needle\nsecret = 'never'\n", newline="\n", encoding="utf-8")
+        (self.src/".hidden.py").write_text("needle\n", newline="\n", encoding="utf-8")
         result = self.ro.call("workspace_search", {"query":"needle","path":"src"})
         self.assertTrue(result["truncated"])
         self.assertEqual(len(result["matches"]),32)
@@ -485,11 +501,11 @@ class CommandTests(TestCase):
         self.temp = Path(tmp.name).resolve()
         self.root = self.temp / "프로젝트"  # a name that the rules must quote as it is
         self.root.mkdir()
-        (self.root / "notes.txt").write_text("inside")
+        (self.root / "notes.txt").write_text("inside", encoding="utf-8")
         (self.root / ".git").mkdir()
-        (self.root / ".git" / "config").write_text("[core]\n")
+        (self.root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
         self.outside = self.temp / "outside.md"
-        self.outside.write_text("outside-secret")
+        self.outside.write_text("outside-secret", encoding="utf-8")
         self.ws = self.space()
 
     def space(self, **options):
@@ -539,7 +555,7 @@ class CommandTests(TestCase):
         self.assertEqual(done["output_sha256"], hashlib.sha256(done["output"].encode()).hexdigest())
         self.assertEqual((done["output_bytes"], done["truncated"], done["withheld_lines"]),
                          (len(done["output"].encode()), False, 0))
-        self.assertEqual((self.root / "sub" / "made.txt").read_text(), "made\n")
+        self.assertEqual((self.root / "sub" / "made.txt").read_text(encoding="utf-8"), "made\n")
         home = self.run_command('echo "$HOME"; echo "$TMPDIR"; echo x > "$TMPDIR/t" && cat "$TMPDIR/t"')
         scratch, temp, written = home["output"].split()
         self.assertEqual((os.path.dirname(scratch), written), (os.path.dirname(temp), "x"))
@@ -559,8 +575,8 @@ class CommandTests(TestCase):
         self.assertNotIn("outside-secret", done["output"])
         self.assertFalse(escape.exists() or (self.root / "hard.md").exists()
                          or (self.root / ".git" / "hooked").exists())
-        self.assertEqual(self.outside.read_text(), "outside-secret")
-        self.assertEqual((self.root / ".git" / "config").read_text(), "[core]\n")
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "outside-secret")
+        self.assertEqual((self.root / ".git" / "config").read_text(encoding="utf-8"), "[core]\n")
         self.assertEqual(done["output"].count("Operation not permitted"), 9)  # all but the last two commands
 
     def test_terminals_and_system_databases_stay_closed(self):
@@ -585,15 +601,15 @@ class CommandTests(TestCase):
         # Exercise the same seven writes even when different spellings are distinct directories.
         (self.root / "nested" / ".GIT").mkdir(exist_ok=True)
         (self.root / ".Git").mkdir(exist_ok=True)
-        (self.root / "nested" / ".git" / "config").write_text("[core]\n")
+        (self.root / "nested" / ".git" / "config").write_text("[core]\n", encoding="utf-8")
         (self.root / "sub").mkdir()
-        (self.root / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n")
+        (self.root / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n", encoding="utf-8")
         done = self.run_command("echo x >> nested/.git/config; echo x > nested/.GIT/hook; rm sub/.git;"
                                 " echo x > sub/.git; mkdir -p fresh/.git; echo x > .Git/config; mkdir -p other/.GIT;"
                                 " echo end")
         self.assertEqual((done["output"].count("Operation not permitted"), done["output"].splitlines()[-1]), (7, "end"))
-        self.assertEqual((self.root / "nested" / ".git" / "config").read_text(), "[core]\n")
-        self.assertEqual((self.root / "sub" / ".git").read_text(), "gitdir: ../.git/modules/sub\n")
+        self.assertEqual((self.root / "nested" / ".git" / "config").read_text(encoding="utf-8"), "[core]\n")
+        self.assertEqual((self.root / "sub" / ".git").read_text(encoding="utf-8"), "gitdir: ../.git/modules/sub\n")
         self.assertEqual(sorted(p.name for p in (self.root / "nested" / ".git").iterdir()), ["config"])
         self.assertFalse((self.root / "fresh" / ".git").exists() or (self.root / "other" / ".GIT").exists())
         # Names that only begin like it stay writable.
@@ -611,10 +627,10 @@ class CommandTests(TestCase):
     def test_an_owner_chosen_folder_is_readable_and_a_protected_one_is_not(self):
         shared = self.temp / "shared"
         shared.mkdir()
-        (shared / "tool.txt").write_text("shared-tool\n")
+        (shared / "tool.txt").write_text("shared-tool\n", encoding="utf-8")
         vault = self.root / "vault"
         vault.mkdir()
-        (vault / "key.txt").write_text("vault-key\n")
+        (vault / "key.txt").write_text("vault-key\n", encoding="utf-8")
         command = f"cat '{shared}/tool.txt'; cat vault/key.txt; echo x > '{shared}/new.txt'; echo end"
         plain = self.run_command(command)["output"].splitlines()
         self.assertEqual((plain[1], plain[-1]), ("vault-key", "end"))

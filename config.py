@@ -6,13 +6,14 @@ from pathlib import Path
 import re
 import sys
 
+import host_os
 from ledger import VERSION
 import omp_profile
 from worker import catalog, GUIDE
 
 
 def omp():
-    home = Path(os.getenv("PICKLIMATION_HOME") or "~/.picklimation").expanduser().resolve()
+    home = Path(os.getenv("PICKLIMATION_HOME") or "~/.picklimation").expanduser().absolute()
     from api_product import DEFAULT_PORT, read_config
     port = os.getenv("PICKLIMATION_PORT") or str(read_config(home).get("port", DEFAULT_PORT))
     return {"mcpServers": {"picklimation": {
@@ -85,6 +86,7 @@ def connector(host, workspace="none", skills=False):
 
 
 if __name__ == "__main__":
+    host_os.utf8_streams()
     ap = argparse.ArgumentParser()
     commands = ap.add_subparsers(dest="target", required=True)
     commands.add_parser("omp")
